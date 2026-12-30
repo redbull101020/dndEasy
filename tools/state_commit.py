@@ -1,6 +1,7 @@
 """Recoverable, revision-checked multi-document commit for a single v4 writer.
 
-Usage: state_commit.py begin 00000001;
+Usage: state_commit.py diagnose [00000001];
+       state_commit.py begin 00000001;
        state_commit.py resolve-check 00000001 --roll-id roll-1 --expression 1d20 --dc 12;
        state_commit.py commit-intent 00000001;
        state_commit.py roll 00000001 --roll-id roll-1 --expression 1d20 --dc 12;
@@ -266,6 +267,12 @@ def abort(root: Path, folder: Path, reason: str) -> dict:
                 or tx_path(root, folder, "manifest.json").exists()):
             raise ValidationError("Abort record conflicts with the original cancellation")
         return {"status": "aborted", **original, "replayed": True}
+    cancellation = _cancellation_plan(root, folder, current, reason)
+    write_abort(root, folder, cancellation)
+    return {"status": "aborted", **cancellation}
+
+
+def _cancellation_plan(root: Path, folder: Path, current: str | None, reason: str) -> dict:
     if current not in {None, "rolled", "preparing"}:
         raise ValidationError("Prepared or partially written package can only recover forward")
     if tx_path(root, folder, "manifest.json").exists():
@@ -282,9 +289,7 @@ def abort(root: Path, folder: Path, reason: str) -> dict:
             copy = tx_path(root, folder, f"old/{target}")
             if copy.is_file() and digest(read_bounded(copy)) != digest(read_existing(root, target)):
                 raise ValidationError("Game file already changed; abort forbidden")
-    cancellation = {"reason": reason, "rolls": record["rolls"] if record else []}
-    write_abort(root, folder, cancellation)
-    return {"status": "aborted", **cancellation}
+    return {"reason": reason, "rolls": record["rolls"] if record else []}
 
 
 def check_adventure_transition(old: bytes, new: bytes, mechanic: dict, targets: list[str]) -> None:
@@ -354,9 +359,7 @@ def ordinary_turn(old: bytes, new: bytes, targets: list[str], mechanic: dict) ->
             re.findall(r"(?m)^- Character: (\S+) ", after["Player Characters"]))
 
 
-@serialized_writer
-def prepare(root: Path, folder: Path) -> dict:
-    status = tx_path(root, folder, "status")
+def _preparation_plan(root: Path, folder: Path) -> tuple[str | None, dict]:
     present_status = operation_status(root, folder)
     if present_status not in {None, "rolled", "preparing"}:
         raise ValidationError("Transaction is already prepared")
@@ -415,6 +418,7 @@ def prepare(root: Path, folder: Path) -> dict:
         raise ValidationError("Item Truth Registry change requires an explicit mechanic")
     if before_item_effects != after_item_effects and mechanic_type not in {"item-effect", "item-curse-removal"}:
         raise ValidationError("Item Effect Ledger change requires an explicit mechanic")
+    advancing = value(candidate_save, "Last transition").split(";", 1)[0] == "kind=character-level-up"
     for target, new_data in overlays.items():
         if not target.startswith("characters/"):
             continue
@@ -423,6 +427,12 @@ def prepare(root: Path, folder: Path) -> dict:
             continue
         before_sections = sheet_sections(old_data, target)
         after_sections = sheet_sections(new_data, target)
+        old_status = field(before_sections["Metadata"], "Character status", target)
+        if old_status != "creating" and field(after_sections["Metadata"], "Character status", target) == "creating":
+            raise ValidationError("An existing character cannot return to creation")
+        if old_status != "creating" and before_sections["Identity"] != after_sections["Identity"]:
+            advancing |= (field(before_sections["Identity"], "Class and level", target).split()[-1] !=
+                          field(after_sections["Identity"], "Class and level", target).split()[-1])
         if mechanic_type != "adventure-close" and before_sections["Awards"] != after_sections["Awards"]:
             raise ValidationError("Prior Awards cannot change outside adventure-close")
         before_item_events = inventory_events(before_sections["Inventory Events"], target)
@@ -439,6 +449,9 @@ def prepare(root: Path, folder: Path) -> dict:
         elif inventory_changed and mechanic_type not in {
                 "inventory-change", "item-effect", "adventure-close", "item-identification", "item-identification-reroll"}:
             raise ValidationError(f"Inventory change requires an explicit mechanic: {target}")
+    if advancing:
+        from level_up import check_approval
+        check_approval(root, folder, baseline, proposal, overlays)
     check_mechanic(root, folder, proposal, overlays)
     candidate = validate(root, turn=fast, overrides=overlays, check_transactions=False)
     check_stage_step(baseline["workflow_stage"], candidate["workflow_stage"])
@@ -465,6 +478,26 @@ def prepare(root: Path, folder: Path) -> dict:
                 raise ValidationError(f"New currency events require current transaction ID: {target}")
     from turn_context import assert_bootstrap_available
     assert_bootstrap_available(root, candidate, overlays)
+    manifest = {"proposal": proposal, "files": files, "candidate": candidate,
+                "intent_sha256": intent_sha,
+                "roll_sha256": digest(read_existing(root, f"transactions/{folder.name}/rolls.json")),
+                "baseline": {"CAMPAIGN.md": digest(read_existing(root, "CAMPAIGN.md")),
+                             "SAVE.md": digest(read_existing(root, "SAVE.md"))}}
+    return present_status, manifest
+
+
+def _manifest_bytes(manifest: dict) -> bytes:
+    data = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    if len(data) > MANIFEST_LIMIT:
+        raise ValidationError("Oversized prepared manifest")
+    return data
+
+
+@serialized_writer
+def prepare(root: Path, folder: Path) -> dict:
+    status = tx_path(root, folder, "status")
+    present_status, manifest = _preparation_plan(root, folder)
+    targets = target_list(manifest["proposal"])
     if present_status in {None, "rolled"}:
         write_durable(status, b"preparing\n", resume=True)
     for target in targets:
@@ -473,22 +506,15 @@ def prepare(root: Path, folder: Path) -> dict:
             old_path = tx_path(root, folder, f"old/{target}")
             if not old_path.is_file():
                 write_durable(old_path, old_data, resume=True)
-    manifest = {"proposal": proposal, "files": files, "candidate": candidate,
-                "intent_sha256": intent_sha,
-                "roll_sha256": digest(read_existing(root, f"transactions/{folder.name}/rolls.json")),
-                "baseline": {"CAMPAIGN.md": digest(read_existing(root, "CAMPAIGN.md")),
-                             "SAVE.md": digest(read_existing(root, "SAVE.md"))}}
     manifest_path = tx_path(root, folder, "manifest.json")
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    if len(manifest_bytes) > MANIFEST_LIMIT:
-        raise ValidationError("Oversized prepared manifest")
+    manifest_bytes = _manifest_bytes(manifest)
     if manifest_path.is_file():
         if read_bounded(manifest_path, MANIFEST_LIMIT) != manifest_bytes:
             raise ValidationError("Already prepared manifest differs from resumed candidate")
     else:
         write_durable(manifest_path, manifest_bytes, resume=True)
     write_durable(status, b"prepared\n", resume=True)
-    return candidate
+    return manifest["candidate"]
 
 
 def _verify_prepared_rolls(root: Path, folder: Path, manifest: dict) -> None:
@@ -523,7 +549,6 @@ def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
 
 @serialized_writer
 def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict:
-    status_path = tx_path(root, folder, "status")
     status = operation_status(root, folder)
     if status in {None, "rolled"}:
         temp = tx_path(root, folder, "status.tmp-v4")
@@ -544,6 +569,20 @@ def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict
         return _replay_receipt(root, folder, prepared_manifest(root, folder))
     if status != "prepared":
         raise ValidationError("Transaction status is not prepared")
+    overlays, candidate, fast = _application_plan(root, folder, recovery=recovery)
+    for target, data in overlays.items():
+        target_path = canonical_path(root, target)
+        if read_existing(root, target) != data or pending_write(target_path, data):
+            write_durable(target_path, data, resume=True)
+    verified = validate(root, turn=fast, check_transactions=False)
+    if verified != candidate:
+        raise ValidationError("Written state failed verification; recover before play")
+    write_durable(tx_path(root, folder, "status"), b"committed\n", resume=True)
+    return validate(root, turn=fast)
+
+
+def _application_plan(root: Path, folder: Path, *, recovery: bool) -> tuple[dict[str, bytes], dict, bool]:
+    status_path = tx_path(root, folder, "status")
     _require_single_writer(root, folder)
     manifest = prepared_manifest(root, folder)
     _verify_prepared_rolls(root, folder, manifest)
@@ -584,15 +623,7 @@ def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict
     if not fast:
         from turn_context import assert_bootstrap_available
         assert_bootstrap_available(root, candidate, overlays)
-    for target in targets:
-        target_path = canonical_path(root, target)
-        if digest(read_existing(root, target)) != files[target]["new"] or pending_write(target_path, overlays[target]):
-            write_durable(target_path, overlays[target], resume=True)
-    verified = validate(root, turn=fast, check_transactions=False)
-    if verified != candidate:
-        raise ValidationError("Written state failed verification; recover before play")
-    write_durable(status_path, b"committed\n", resume=True)
-    return validate(root, turn=fast)
+    return overlays, candidate, fast
 
 
 @serialized_writer
@@ -654,8 +685,9 @@ def main() -> int:
     parser = Parser(description=__doc__)
     parser.add_argument("operation", choices=(
         "begin", "resolve-check", "commit-intent", "submit-workshop", "roll", "prepare", "apply", "recover", "abort",
+        "diagnose",
     ))
-    parser.add_argument("transaction_id")
+    parser.add_argument("transaction_id", nargs="?")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--roll-id")
     parser.add_argument("--expression")
@@ -670,18 +702,23 @@ def main() -> int:
     parser.add_argument("--reason")
     parser.add_argument("--intent-sha256", type=str.lower, help="Expected SHA-256 of the exact intent.json bytes")
     arguments = parser.parse_args()
+    if arguments.operation != "diagnose" and arguments.transaction_id is None:
+        parser.error("A transaction ID is required")
     try:
         root = arguments.root.resolve(strict=True)
         if arguments.intent_sha256 is not None and arguments.operation != "commit-intent":
             raise ValidationError("--intent-sha256 requires commit-intent")
-        if arguments.operation == "submit-workshop":
+        if arguments.operation == "diagnose":
+            from diagnostics import diagnose
+            result = diagnose(root, arguments.transaction_id)
+        elif arguments.operation == "submit-workshop":
             from workshop_render import read_request, submit
             result = submit(root, arguments.transaction_id, read_request(sys.stdin.buffer))
         elif arguments.operation == "begin":
             result = begin(root, arguments.transaction_id)
         elif arguments.operation != "resolve-check":
             folder = transaction_folder(root, arguments.transaction_id)
-        if arguments.operation in {"begin", "submit-workshop"}:
+        if arguments.operation in {"begin", "submit-workshop", "diagnose"}:
             pass
         elif arguments.operation in {"roll", "resolve-check"}:
             if arguments.roll_id is None or arguments.expression is None or arguments.dc is None:

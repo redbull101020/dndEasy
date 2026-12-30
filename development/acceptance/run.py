@@ -14,7 +14,8 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1]
-SCENARIOS = ("setup_check.py", "accept.py", "items_check.py", "lifecycle_check.py", "workshops_check.py")
+SCENARIOS = ("setup_check.py", "accept.py", "items_check.py", "lifecycle_check.py", "workshops_check.py",
+             "alpha3_check.py")
 PYTHON = [sys.executable, "-I", "-B", "-S", "-X", "utf8"]
 
 

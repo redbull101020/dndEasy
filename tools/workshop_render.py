@@ -28,6 +28,7 @@ STAGES = {
     "adventure-approve": ("await-story", "between-adventures"),
     "settings-finalize": ("await-final-settings",),
     "character-replace": ("between-adventures",),
+    "character-level-up": ("between-adventures",),
     "adventure-activate": ("between-adventures",),
 }
 INITIAL_FIELDS = {
@@ -201,7 +202,7 @@ def _open_scene(save: str, scene: dict, *, initial: bool) -> str:
 
 
 def build(root: Path, baseline: dict, intent: dict, action: dict, now: str,
-          *, campaign_id: str | None = None) -> dict[str, bytes]:
+          *, campaign_id: str | None = None, preview_details: dict | None = None) -> dict[str, bytes]:
     op, stage = action["op"], baseline["workflow_stage"]
     require(baseline["campaign_status"] != "paused", "Campaign is paused")
     require(baseline["campaign_status"] != "ended", "Campaign has ended")
@@ -252,6 +253,20 @@ def build(root: Path, baseline: dict, intent: dict, action: dict, now: str,
         updates.update({label + " revision": 1, label + " sha256": digest(outputs[path])})
     elif op in {"characters-approve", "character-replace"}:
         save, following = _party(root, save, campaign, action, cid, now, outputs)
+    elif op == "character-level-up":
+        from level_up import advance
+        actor = action["actor"]
+        require(actor in roster_ids(save), "Unknown character to level up")
+        path = f"characters/{actor}.md"
+        sheet, change = advance(read_existing(root, path).decode("utf-8"), action, now)
+        outputs[path] = sheet.encode("utf-8")
+        revision = change["after"]["character_revision"]
+        record = f"- Character: {actor} | revision: {revision} | sha256: {digest(outputs[path])}"
+        save, count = re.subn(rf"(?m)^- Character: {re.escape(actor)} \| .+$", lambda _: record, save)
+        require(count == 1, "Character roster update failed")
+        updates["Last transition"] = f"kind={op}; actor={actor}; level={action['target_level']}"
+        if preview_details is not None:
+            preview_details["level_up"] = change
     elif op == "adventure-approve":
         require(field(save, "Story sha256", "SAVE.md") != "none", "Approve the campaign story first")
         number = f"{baseline['completed_adventures'] + 1:04d}"
@@ -295,13 +310,14 @@ def preview(root: Path, intent: dict, *, current: Path | None = None) -> dict:
     baseline = validate(root, check_transactions=False)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     # No campaign ID is issued until an approved request reaches the renderer.
-    outputs = build(root, baseline, intent, action, now, campaign_id="0" * 32)
+    details = {}
+    outputs = build(root, baseline, intent, action, now, campaign_id="0" * 32, preview_details=details)
     result = validate(root, overrides=outputs, check_transactions=False)
     from turn_context import assert_bootstrap_available
     assert_bootstrap_available(root, result, outputs)
     return {**{key: result[key] for key in ("status", "configuration_revision", "save_revision",
             "workflow_stage", "character_count", "adventure_candidate", "active_adventure")},
-            "preview": True, "operation": action["op"], "targets": sorted(outputs)}
+            "preview": True, "operation": action["op"], "targets": sorted(outputs), **details}
 
 
 @serialized_writer

@@ -78,6 +78,8 @@ WORKSHOPS = {
                           "reward_items": array(ref("item")), "reward_truths": array(ref("truth"))},
     "settings-finalize": {"fields": FIELD_MAP, "scene": SCENE, "house_rules": TEXT, "rulings": TEXT},
     "character-replace": {"retire": ACTOR, "hero": HERO},
+    "character-level-up": {"actor": ACTOR, "target_level": INT, "rules_max_hp": INT,
+                           "fields": FIELD_MAP, "new_features": array(TEXT)},
     "adventure-activate": {"adventure_id": {**TEXT, "pattern": "^[0-9]{4}$"}, "scene": SCENE},
 }
 MUTATION = variants("op", {
@@ -99,6 +101,7 @@ MUTATION = variants("op", {
 })
 for operation, attributes in WORKSHOPS.items():
     optional = {"adventure-approve": ("reward_items", "reward_truths"),
+                "character-level-up": ("fields", "new_features"),
                 "adventure-activate": ("scene",)}.get(operation, ())
     MUTATION["oneOf"].append(obj({"op": {"const": operation}, "approved": BOOL, **attributes}, optional))
 OPERATION = obj({"actor": TEXT, "item": TEXT, "quantity_change": INT, "peer": NTEXT,

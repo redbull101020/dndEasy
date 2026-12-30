@@ -49,6 +49,20 @@ class WireContract(unittest.TestCase):
                     with self.assertRaises(InputError):
                         validate_intent(value)
 
+    def test_level_up_example_and_wrong_types(self):
+        request = json.loads(Path(__file__).with_name("level-up.example.json").read_bytes())
+        validator = Draft202012Validator(SCHEMA)
+        validator.validate(request)
+        validate_intent(request)
+        for change in ({"target_level": True}, {"rules_max_hp": "16"}, {"actor": "../pc-01"},
+                       {"fields": {"Skills": 2}}, {"new_features": "Дар"}, {"approved": 1},
+                       {"xp": 300}, {"reward_items": []}):
+            with self.subTest(change=change):
+                bad = {**request, "mutations": [{**request["mutations"][0], **change}]}
+                self.assertFalse(validator.is_valid(bad))
+                with self.assertRaises(InputError):
+                    validate_intent(bad)
+
     def test_runtime_generated_documents(self):
         f = Fixture("playing")
         self.addCleanup(f.close)

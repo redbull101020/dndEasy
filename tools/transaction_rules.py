@@ -195,6 +195,16 @@ def _receipt(folder: Path, record: dict, index: int) -> dict:
 def recorded_rolls(root: Path, folder: Path, *, resume: Callable[[dict], None] | None = None,
                    recover_receipt: bool = False) -> dict | None:
     """Verify the entire chain before resuming its final interrupted publication."""
+    record, pending = roll_publication_plan(root, folder, resume=resume, recover_receipt=recover_receipt)
+    for destination, data in pending:
+        write_durable(destination, data, resume=True)
+    return record
+
+
+def roll_publication_plan(root: Path, folder: Path, *, resume: Callable[[dict], None] | None = None,
+                          recover_receipt: bool = False) -> tuple[dict | None, list[tuple[Path, bytes]]]:
+    """Check a possible publication without writing, even if recovery is requested."""
+    pending = []
     path = tx_path(root, folder, "rolls.json")
     status_path = tx_path(root, folder, "status")
     status = read_status(root, folder)
@@ -210,7 +220,7 @@ def recorded_rolls(root: Path, folder: Path, *, resume: Callable[[dict], None] |
     if not receipts:
         if path.exists() or tx_path(root, folder, "rolls.json.tmp-v4").exists() or status == "rolled":
             raise ValidationError("Missing independent durable roll receipt")
-        return None
+        return None, pending
     if len(receipts) > 24 or receipts != [f"roll-{i + 1:02d}.json" for i in range(len(receipts))]:
         raise ValidationError("Roll receipt sequence mismatch")
     record = None
@@ -260,12 +270,14 @@ def recorded_rolls(root: Path, folder: Path, *, resume: Callable[[dict], None] |
             data = _roll_bytes(_receipt(folder, record, index))
             if target.exists() or not pending_write(target, data):
                 raise ValidationError("Interrupted roll receipt changed during recovery")
-            write_durable(target, data, resume=True)
+            pending.append((target, data))
         if publish:
-            write_durable(path, _roll_bytes(record), resume=True)
+            data = _roll_bytes(record)
+            pending_write(path, data)
+            pending.append((path, data))
         if status is None or status_pending:
-            write_durable(status_path, b"rolled\n", resume=True)
-    return record
+            pending.append((status_path, b"rolled\n"))
+    return record, pending
 
 
 def _check_roll_baseline(root: Path, record: dict) -> None:

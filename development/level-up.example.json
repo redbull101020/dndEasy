@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "reason": "Герой достиг второй ступени после первого приключения",
+  "expected_configuration_revision": 2,
+  "expected_save_revision": 8,
+  "transition": {"kind": "character-level-up"},
+  "mutations": [
+    {
+      "op": "character-level-up",
+      "approved": false,
+      "actor": "pc-01",
+      "target_level": 2,
+      "rules_max_hp": 16
+    }
+  ]
+}
