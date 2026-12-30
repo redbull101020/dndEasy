@@ -1,4 +1,4 @@
-name: Runtime V4.2
+name: Runtime V4.3
 on: [push, pull_request]
 permissions:
   contents: read
@@ -23,3 +23,4 @@ jobs:
       - run: python -m pip install --only-binary=:all: -r development/requirements.txt
       - run: python -B -I -X utf8 development/run.py
       - run: python -I -B -S -X utf8 trusted.py build_release --output-dir release
+      - run: python -I -B -S -X utf8 development/acceptance/run.py --archive release --with-compatibility

@@ -5,6 +5,8 @@ import json
 import re
 import sys
 
+from runtime_model import WriterBusy
+
 
 def failure(error: Exception, *, tx: str | None = None, operation: str = "read",
             code: str | None = None, field: str | None = None) -> int:
@@ -13,6 +15,8 @@ def failure(error: Exception, *, tx: str | None = None, operation: str = "read",
     action = "inspect"
     if code == "USAGE":
         action = "check-arguments"
+    elif isinstance(error, WriterBusy):
+        code, field, action = "WRITER_BUSY", "transaction", "retry-same-request"
     elif getattr(error, "field", None):
         code, field, action = "INVALID_INPUT", error.field, "correct-input"
     elif "paused" in message.lower():

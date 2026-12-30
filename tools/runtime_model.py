@@ -10,6 +10,10 @@ class ValidationError(Exception):
     pass
 
 
+class WriterBusy(ValidationError):
+    """No operation started because another local writer still owns the lock."""
+
+
 STAGES = (
     "new", "await-lore", "await-characters", "await-story",
     "await-final-settings", "playable", "playing", "between-adventures", "complete",

@@ -1,4 +1,4 @@
-"""Verify a V4.2.2 distribution before loading any project module.
+"""Verify a V4.3 Alpha 1 distribution before loading any project module.
 
 Start this independently checked file with python -I -B -S -X utf8.
 The release digest or this launcher's digest must come from a trusted channel.
@@ -15,7 +15,7 @@ import re
 import stat
 import sys
 
-PIN = "7e05f8d7a23a257c5a135bf65e13a637fc72b64d2cab9e0f4a6bc031e8a64df5"
+PIN = "2bb9225db781c93f9182656f7b5af778ab89510df599df6d0c9ce10d2fa7c955"
 COMMANDS = {"validate_runtime", "turn_context", "state_commit", "state_render", "dice", "build_release", "snapshot"}
 MAX_BYTES = 2 * 1024 * 1024
 

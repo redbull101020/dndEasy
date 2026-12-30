@@ -34,7 +34,7 @@ from transaction_rules import (
     validate_inventory_operation,
     write_durable,
 )
-from transaction_store import load_json, operation_status, read_bounded, read_json, tx_path
+from transaction_store import load_json, operation_status, read_bounded, read_json, serialized_writer, tx_path
 from v4_core import (
     ADVENTURE_SECTIONS,
     CHARACTER_ID,
@@ -1120,12 +1120,15 @@ def build_candidate(root: Path, folder: Path, intent: dict, save_text: str, stag
     return overlays, proposal
 
 
-def render(root: Path, transaction_id: str) -> dict[str, object]:
+@serialized_writer
+def render(root: Path, transaction_id: str, *, expected_intent_sha256: str | None = None) -> dict[str, object]:
     folder = transaction_folder(root, transaction_id)
     if operation_status(root, folder) not in {None, "rolled"}:
         raise ValidationError("Renderer may only update an open or rolled transaction")
     intent, intent_raw = load_intent(root, folder)
     intent_hash = sha256(intent_raw)
+    if expected_intent_sha256 is not None and intent_hash != expected_intent_sha256:
+        raise ValidationError("Transaction ID conflict: intent changed while waiting for the writer")
     prior, pending = render_history(root, folder, intent_hash)
     baseline_save = read_existing(root, "SAVE.md")
     if baseline_save is None:

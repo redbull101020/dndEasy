@@ -22,9 +22,9 @@ from pathlib import Path
 
 from build_release import PACKAGE_FILES
 from state_commit import _verify_prepared_rolls
-from transaction_rules import recorded_rolls
+from transaction_rules import check_receipt_save, recorded_rolls
 from transaction_store import (ABORT_LIMIT, MANIFEST_LIMIT, iter_transaction_statuses, operation_status,
-                               prepared_manifest, read_bounded, read_json, tx_path)
+                               prepared_manifest, read_bounded, read_json, tx_path, writer_lock)
 from turn_context import assert_bootstrap_available, campaign_sections
 from v4_core import BASE_DIRS, ValidationError, _safe_path, allowed_target, field, require, validate
 
@@ -103,6 +103,7 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
         if copy_to is not None:
             _put(copy_to, name, raw)
     require({"CAMPAIGN.md", "SAVE.md"} <= hashes.keys(), "Missing campaign or save in snapshot")
+    history = {}
     for folder, status in iter_transaction_statuses(root):
         require(status in {"committed", "aborted"} and operation_status(root, folder) == status,
                 f"Unfinished transaction: {folder.name}")
@@ -118,9 +119,13 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
                         candidate["save_revision"] <= state["save_revision"] and
                         candidate["configuration_revision"] <= state["configuration_revision"],
                         f"Invalid transaction receipt: {folder.name}")
-            if receipt.get("intent_sha256"):
-                require(hashes.get(prefix + "intent.json") == receipt["intent_sha256"],
-                        f"Changed transaction intent: {folder.name}")
+                revision = candidate["save_revision"]
+                require(revision not in history, f"Duplicate committed save revision: {revision}")
+                check_receipt_save(root, folder, receipt)
+                history[revision] = receipt["files"]["SAVE.md"]
+            # Legacy proposals have neither an intent nor its digest.
+            require(hashes.get(prefix + "intent.json") == receipt.get("intent_sha256"),
+                    f"Changed transaction intent: {folder.name}")
             for target, versions in receipt["files"].items():
                 for version, expected in versions.items():
                     require(hashes.get(prefix + version + "/" + target) == expected,
@@ -131,6 +136,14 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
             require(not tx_path(root, folder, "manifest.json").exists() and
                     cancellation["rolls"] == (record["rolls"] if record else []),
                     f"Inconsistent cancellation record: {folder.name}")
+    if state is not None:
+        # A legacy history may start late or have gaps. Compare only known neighbours.
+        for revision, pair in history.items():
+            if revision - 1 in history:
+                require(history[revision - 1]["new"] == pair["old"],
+                        f"Inconsistent transaction history at save revision: {revision}")
+            if revision == state["save_revision"]:
+                require(pair["new"] == hashes["SAVE.md"], "Latest transaction differs from SAVE.md")
     return hashes
 
 
@@ -156,6 +169,11 @@ def _publish(stage: Path, destination: Path, state: dict, count: int) -> dict:
 
 def create_snapshot(root: Path, destination: Path) -> dict:
     root = _directory(root)
+    with writer_lock(root):
+        return _create_snapshot(root, destination)
+
+
+def _create_snapshot(root: Path, destination: Path) -> dict:
     destination = _external(destination, root)
     state = _state(root)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".campaign-") as temp:

@@ -2,23 +2,31 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
+import threading
+import time
 from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 from transaction_checks import (CHECK_TYPES, TX_ID, _baseline, _is_counter, _is_digest,
                                 validate_rolls, validate_roll_record)
-from runtime_model import FORMAT_VERSION, MAX_TEXT_BYTES, REPARSE, STAGES, ValidationError, allowed_target
+from runtime_model import (FORMAT_VERSION, MAX_TEXT_BYTES, REPARSE, STAGES, ValidationError,
+                           WriterBusy, allowed_target)
 
 
 JSON_LIMIT = 1024 * 1024
 MANIFEST_LIMIT = 4 * JSON_LIMIT
 ABORT_LIMIT = 64 * 1024
 STATUS_LIMIT = 32
+WRITER_TIMEOUT = 15.0
+_writer = threading.local()
 SERVICE_NAMES = frozenset({"status", "abort.json", "intent.json", "proposal.json", "manifest.json",
                            "render.json", "render-pending.json", "rolls.json"})
 
@@ -55,6 +63,64 @@ def _checked(root: Path, relative: str, *, directory: bool = False, missing: boo
         elif not _regular(info):
             raise ValidationError(f"Expected an unlinked regular file: {relative}")
     return path
+
+
+def _try_lock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        # Windows byte-range locks also exclude readers. Reserve one byte
+        # beyond the largest valid document on an immutable, read-only handle.
+        os.lseek(fd, MAX_TEXT_BYTES + 1, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextmanager
+def writer_lock(root: Path) -> Iterator[None]:
+    """Hold one OS lock per installed campaign through the entire operation.
+
+    AGENTS.md is required, fingerprinted and never replaced by a transaction.
+    Closing the handle (including on process exit) releases the lock. A nested
+    render/prepare/apply in the owning thread keeps the outer handle open.
+    """
+    key = (os.getpid(), root.absolute())
+    previous = getattr(_writer, "owner", None)
+    if previous == key:
+        yield
+        return
+    path = _checked(root, "AGENTS.md", missing=False)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as handle:
+        fd = handle.fileno()
+        deadline = time.monotonic() + WRITER_TIMEOUT
+        while True:
+            try:
+                _try_lock(fd)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise WriterBusy("Campaign writer busy; retry the same request") from exc
+                time.sleep(0.05)
+        info = os.fstat(fd)
+        if not _regular(info) or not os.path.samestat(info, path.lstat()):
+            raise ValidationError("Campaign lock file changed")
+        _writer.owner = key
+        try:
+            yield
+        finally:
+            _writer.owner = previous
+
+
+def serialized_writer(operation):
+    @wraps(operation)
+    def locked(root: Path, *args, **kwargs):
+        with writer_lock(root):
+            return operation(root, *args, **kwargs)
+    return locked
 
 
 def transaction_folder(root: Path, identifier: str, *, missing: bool = False) -> Path:

@@ -11,9 +11,9 @@ from hypothesis import settings, strategies as st
 from hypothesis.configuration import set_hypothesis_home_dir
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
-from state_commit import apply_or_recover, commit_intent, prepare, resolve_check
-from state_render import render
+from state_commit import apply_or_recover, commit_intent, resolve_check
 from test_state_render import write_intent
+from test_v43_recovery import interrupt_before_replace
 from test_validate_runtime import Fixture
 from turn_context import build_context
 from v4_core import ValidationError
@@ -46,19 +46,23 @@ class CampaignSequence(RuleBasedStateMachine):
         names = ["SAVE.md", "CAMPAIGN.md", "adventures/0001.md", *(f"characters/{actor}.md" for actor in HEROES)]
         return {name: (self.root / name).read_bytes() for name in names}
 
-    def apply(self, *, interrupted=False, **intent):
+    def apply(self, *, interrupt_sheet=None, **intent):
         tx = self.tx
         folder = self.root / "transactions" / tx
         write_intent(self.fixture, tx, **intent)
-        if interrupted:
-            render(self.root, tx)
-            prepare(self.root, folder)
-            # Reproduce a crash after SAVE has been replaced but before the character sheets.
-            (self.root / "SAVE.md").write_bytes((folder / "new" / "SAVE.md").read_bytes())
+        if interrupt_sheet:
+            # Interrupt after SAVE but before the final sheet. A second crash
+            # can occur during recovery, after all sheets have been replaced.
+            with interrupt_before_replace(self.root / f"characters/{interrupt_sheet}.md"):
+                commit_intent(self.root, tx)
             with unittest.TestCase().assertRaisesRegex(ValidationError, "Unfinished transaction"):
                 build_context(self.root, "bootstrap")
+            with interrupt_before_replace(folder / "status"):
+                apply_or_recover(self.root, folder)
+            written = self.canonical_bytes()
             result = apply_or_recover(self.root, folder, recovery=True)
             assert result["scope"] == "full"
+            assert self.canonical_bytes() == written
         else:
             result = commit_intent(self.root, tx)
             assert not result["replayed"]
@@ -68,17 +72,33 @@ class CampaignSequence(RuleBasedStateMachine):
         self.receipts[tx] = self.revision
 
     @initialize(actor=st.sampled_from(PARTICIPANTS), face=st.integers(1, 20),
-                outcome=st.sampled_from(OUTCOMES))
-    def opening_check(self, actor, face, outcome):
+                outcome=st.sampled_from(OUTCOMES),
+                interrupted=st.sampled_from(("roll-01.json", "rolls.json", "status")))
+    def opening_check(self, actor, face, outcome, interrupted):
         self.outcome = outcome
         self.check_snapshot()
         params = (self.root, self.tx, "roll-1", "1d20+2", "normal", 13)
-        with patch("dice.secrets.randbelow", return_value=face - 1):
-            rolled = resolve_check(*params, actor=actor)
-        assert rolled["rolls"] == [face] and rolled["total"] == face + 2
+        folder = self.root / "transactions" / self.tx
+        before = self.canonical_bytes()
+        with patch("dice.secrets.randbelow", return_value=face - 1), interrupt_before_replace(folder / interrupted):
+            resolve_check(*params, actor=actor)
         with patch("state_commit.dice_roll", side_effect=AssertionError("unexpected extra roll")):
-            assert resolve_check(*params, actor=actor) == rolled
-            self.apply(interrupted=True, mutations=[{"op": "hp-delta", "actor": actor, "value": -1}])
+            pending = {p: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+            with unittest.TestCase().assertRaises(ValidationError):
+                resolve_check(*params[:-1], 14, actor=actor)
+            next_tx = f"{self.revision + 2:08d}"
+            with unittest.TestCase().assertRaisesRegex(ValidationError, "unfinished transaction"):
+                resolve_check(self.root, next_tx, "roll-1", "1d20", "normal", 10, actor=actor)
+            assert not (folder.parent / next_tx).exists()
+            assert pending == {p: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+            recovered = apply_or_recover(self.root, folder)
+            assert recovered == {"status": "rolled", "transaction": self.tx, "roll_id": "roll-1"}
+            assert before == self.canonical_bytes()
+            rolled = resolve_check(*params, actor=actor)
+            assert rolled["rolls"] == [face] and rolled["total"] == face + 2
+            self.roll_files = {folder / name: (folder / name).read_bytes()
+                               for name in ("roll-01.json", "rolls.json")}
+            self.apply(interrupt_sheet=actor, mutations=[{"op": "hp-delta", "actor": actor, "value": -1}])
             assert resolve_check(*params, actor=actor) == rolled
         self.hp[actor] -= 1
         self.stage = "playing"
@@ -86,7 +106,8 @@ class CampaignSequence(RuleBasedStateMachine):
     @precondition(lambda self: not self.paused and not self.award)
     @rule(actor=st.sampled_from(PARTICIPANTS), amount=st.sampled_from([-3, -1, 1, 2]), recover=st.booleans())
     def change_hit_points(self, actor, amount, recover):
-        self.apply(interrupted=recover, mutations=[{"op": "hp-delta", "actor": actor, "value": amount}])
+        self.apply(interrupt_sheet=actor if recover else None,
+                   mutations=[{"op": "hp-delta", "actor": actor, "value": amount}])
         self.hp[actor] = max(0, min(12, self.hp[actor] + amount))
 
     @precondition(lambda self: not self.award)
@@ -105,7 +126,7 @@ class CampaignSequence(RuleBasedStateMachine):
     @precondition(lambda self: not self.paused and not self.award)
     @rule(recover=st.booleans())
     def close_adventure(self, recover):
-        self.apply(interrupted=recover, mechanic={
+        self.apply(interrupt_sheet=PARTICIPANTS[-1] if recover else None, mechanic={
             "type": "adventure-close", "adventure_id": "0001", "result": self.outcome,
         })
         self.award = self.outcome
@@ -118,10 +139,14 @@ class CampaignSequence(RuleBasedStateMachine):
         result = commit_intent(self.root, tx)
         assert result["replayed"] and result["save_revision"] == self.receipts[tx]
         assert result["current_save_revision"] == self.revision
+        assert apply_or_recover(self.root, self.root / "transactions" / tx) == result
         assert before == self.canonical_bytes()
 
     @invariant()
     def check_snapshot(self):
+        if self.receipts:
+            assert all(path.read_bytes() == data for path, data in self.roll_files.items())
+            assert not list(self.root.rglob("*.tmp-v4"))
         context = build_context(self.root, "bootstrap")
         assert context["save_revision"] == self.revision and context["configuration_revision"] == 2
         assert context["workflow_stage"] == self.stage

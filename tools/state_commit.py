@@ -27,19 +27,22 @@ import json
 import os  # Kept for compatibility with tests that interrupt os.replace.
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from dice import parse_expression, roll as dice_roll
+from transaction_checks import validate_rolls
 from transaction_rules import (
     _check_roll_baseline, _receipt, _reroll_context, _roll_bytes, _roll_gp, _roll_params,
-    assert_recorded_rolls, check_curse_projection, check_mechanic, gp, recorded_rolls,
+    assert_recorded_rolls, check_curse_projection, check_mechanic, check_receipt_save, gp, recorded_rolls,
     roll_audit, save_item_effects, save_sections, save_truths, sheet_events, sheet_sections,
     transition, value,
 )
 from transaction_store import (
-    CHECK_TYPES, JSON_LIMIT, MANIFEST_LIMIT, STATUS_LIMIT, canonical_path, digest, load_proposal,
+    ABORT_LIMIT, CHECK_TYPES, JSON_LIMIT, MANIFEST_LIMIT, STATUS_LIMIT, canonical_path, digest,
+    iter_transaction_statuses, load_proposal,
     operation_status, pending_write, prepared_manifest, read_bounded, read_existing, read_json, read_status,
-    target_list, transaction_folder, tx_path, unfinished_transaction, write_abort, write_durable,
+    serialized_writer, target_list, transaction_folder, tx_path, unfinished_transaction, write_abort, write_durable,
 )
 from runtime_model import check_pause_transition, check_stage_step
 from v4_core import ValidationError, field, inventory_events, item_truth_definition, validate
@@ -51,6 +54,7 @@ def _require_single_writer(root: Path, folder: Path) -> None:
         raise ValidationError(f"Another unfinished transaction: {conflict}")
 
 
+@serialized_writer
 def begin(root: Path, identifier: str, *, validate_state: bool = True) -> dict[str, object]:
     if re.fullmatch(r"[0-9]{8}", identifier) is None:
         raise ValidationError("Transaction ID must contain exactly eight digits")
@@ -64,13 +68,23 @@ def begin(root: Path, identifier: str, *, validate_state: bool = True) -> dict[s
     return {"status": operation_status(root, folder) or "open", "transaction": identifier}
 
 
-def _persist_roll(root: Path, folder: Path, record: dict) -> None:
-    """Seal an individual result before publishing the package or returning dice."""
-    index = len(record["rolls"]) - 1
+def _persist_roll(root: Path, folder: Path, record: dict, *, draw: Callable[[], dict] | None = None) -> None:
+    """Reserve the receipt before drawing. Even an empty reservation blocks a second draw."""
+    index = len(record["rolls"]) if draw is not None else len(record["rolls"]) - 1
     receipt = tx_path(root, folder, f"roll-{index + 1:02d}.json")
     if receipt.exists():
         raise ValidationError("Roll receipt already exists; retry the same Roll ID")
-    write_durable(receipt, _roll_bytes(_receipt(folder, record, index)))
+    pending = tx_path(root, folder, receipt.name + ".tmp-v4")
+    # Direct roll_once callers may supply a checked, not-yet-created folder.
+    folder.mkdir(exist_ok=True)
+    with pending.open("xb") as stream:
+        if draw is not None:
+            os.fsync(stream.fileno())
+            record["rolls"].append(draw())
+        stream.write(_roll_bytes(_receipt(folder, record, index)))
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(pending, receipt)
     write_durable(tx_path(root, folder, "rolls.json"), _roll_bytes(record))
     write_durable(tx_path(root, folder, "status"), b"rolled\n")
 
@@ -110,6 +124,7 @@ def _check_roll_recovery(root: Path, folder: Path, record: dict) -> None:
                             check["type"], _roll_params(roll))
 
 
+@serialized_writer
 def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str, dc: int,
               reroll_origin: str | None, actor: str | None, resolution: str | None,
               visibility: str = "public", check_type: str | None = None) -> dict:
@@ -193,26 +208,54 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
         raise ValidationError("Only a ready character may make an active check")
     check = {"type": check_type, "actor": actor, "resolution": resolution, "origin_transaction": reroll_origin,
              "sheet_sha256": digest(sheet), "gp": _roll_gp(sheet)}
-    result = dice_roll(parsed, mode)
-    item = {"id": roll_id, "expression": result.expression, "mode": result.mode,
-            "rolls": result.rolls, "total": result.total, "dc": dc}
-    if visibility == "dm":
-        item["visibility"] = "dm"
-    record["rolls"].append(item)
+
+    def draw() -> dict:
+        result = dice_roll(parsed, mode)
+        item = {"id": roll_id, "expression": result.expression, "mode": result.mode,
+                "rolls": result.rolls, "total": result.total, "dc": dc}
+        if visibility == "dm":
+            item["visibility"] = "dm"
+        return item
+
     record["checks"].append(check)
-    _persist_roll(root, folder, record)
-    return item
+    _persist_roll(root, folder, record, draw=draw)
+    return record["rolls"][-1]
 
 
+def _draft_blocking_recovery(root: Path, folder: Path) -> bool:
+    """A second, unstarted intent may block an already partial multi-file apply."""
+    names = {p.name for p in folder.iterdir()}
+    if names - {"intent.json", "abort.json", "abort.json.tmp-v4", "status.tmp-v4"}:
+        return False
+    for name in names:
+        tx_path(root, folder, name)
+    pending = [(other, status) for other, status in iter_transaction_statuses(root)
+               if other != folder and status not in {"committed", "aborted"}]
+    if len(pending) != 1 or pending[0][1] != "prepared":
+        return False
+    prepared_manifest(root, pending[0][0])
+    return True
+
+
+@serialized_writer
 def abort(root: Path, folder: Path, reason: str) -> dict:
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
         raise ValidationError("Abort requires a concrete reason")
     current = read_status(root, folder)
+    if current == "aborted":
+        record = recorded_rolls(root, folder)
+        original = read_json(tx_path(root, folder, "abort.json"), ABORT_LIMIT)
+        validate_rolls(original.get("rolls"))
+        if (original != {"reason": reason, "rolls": record["rolls"] if record else []}
+                or tx_path(root, folder, "manifest.json").exists()):
+            raise ValidationError("Abort record conflicts with the original cancellation")
+        return {"status": "aborted", **original, "replayed": True}
     if current not in {None, "rolled", "preparing"}:
         raise ValidationError("Prepared or partially written package can only recover forward")
     if tx_path(root, folder, "manifest.json").exists():
         raise ValidationError("Manifest already prepared; package can only recover forward")
-    validate(root, check_transactions=False)
+    if current is not None or not _draft_blocking_recovery(root, folder):
+        validate(root, check_transactions=False)
     record = recorded_rolls(root, folder)
     if record is not None:
         if record["baseline"] != {name: digest(read_existing(root, name)) for name in ("CAMPAIGN.md", "SAVE.md")}:
@@ -293,6 +336,7 @@ def ordinary_turn(old: bytes, new: bytes, targets: list[str], mechanic: dict) ->
             re.findall(r"(?m)^- Character: (\S+) ", after["Player Characters"]))
 
 
+@serialized_writer
 def prepare(root: Path, folder: Path) -> dict:
     status = tx_path(root, folder, "status")
     present_status = operation_status(root, folder)
@@ -446,15 +490,20 @@ def _verify_prepared_rolls(root: Path, folder: Path, manifest: dict) -> None:
 
 def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
     _verify_prepared_rolls(root, folder, manifest)
+    check_receipt_save(root, folder, manifest)
     current = validate(root)
     receipt = manifest["candidate"]
     if (receipt["campaign_id"] != current["campaign_id"] or
-            receipt["save_revision"] > current["save_revision"]):
+            receipt["configuration_revision"] > current["configuration_revision"] or
+            receipt["save_revision"] > current["save_revision"] or
+            (receipt["save_revision"] == current["save_revision"] and
+             manifest["files"]["SAVE.md"]["new"] != digest(read_existing(root, "SAVE.md")))):
         raise ValidationError("Invalid transaction receipt")
     return {**receipt, "transaction": folder.name, "replayed": True,
             "current_save_revision": current["save_revision"]}
 
 
+@serialized_writer
 def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict:
     status_path = tx_path(root, folder, "status")
     status = operation_status(root, folder)
@@ -528,6 +577,7 @@ def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict
     return validate(root, turn=fast)
 
 
+@serialized_writer
 def resolve_check(root: Path, identifier: str, roll_id: str, expression: str, mode: str, dc: int,
                   reroll_origin: str | None = None, actor: str | None = None,
                   resolution: str | None = None, visibility: str = "public",
@@ -554,22 +604,36 @@ def resolve_check(root: Path, identifier: str, roll_id: str, expression: str, mo
         raise
 
 
-def commit_intent(root: Path, identifier: str) -> dict:
-    """Render, prepare and apply one semantic intent while preserving recovery states."""
+def commit_intent(root: Path, identifier: str, *, expected_intent_sha256: str | None = None) -> dict:
+    """Bind the request before waiting so a competing draft cannot replace it."""
     folder = transaction_folder(root, identifier)
+    request = tx_path(root, folder, "intent.json")
+    if not request.is_file():
+        raise ValidationError("Transaction ID conflict: the original intent is unavailable")
+    original = digest(read_bounded(request, JSON_LIMIT))
+    if expected_intent_sha256 is not None and original != expected_intent_sha256:
+        raise ValidationError("Transaction ID conflict: unexpected intent SHA-256")
+    return _commit_bound_intent(root, identifier, original)
+
+
+@serialized_writer
+def _commit_bound_intent(root: Path, identifier: str, original: str) -> dict:
+    folder = transaction_folder(root, identifier)
+    request = tx_path(root, folder, "intent.json")
     status = operation_status(root, folder)
     recovery = status in {"preparing", "prepared"}
     if status in {None, "rolled"}:
         from state_render import render
-        render(root, identifier)
+        render(root, identifier, expected_intent_sha256=original)
         prepare(root, folder)
     elif status == "preparing":
+        if digest(read_bounded(request, JSON_LIMIT)) != original:
+            raise ValidationError("Transaction ID conflict: changed intent during preparation")
         prepare(root, folder)
     elif status not in {"prepared", "committed"}:
         raise ValidationError("Transaction cannot be committed from its current status")
     manifest = prepared_manifest(root, folder)
-    request = tx_path(root, folder, "intent.json")
-    if request.stat().st_size > 1024 * 1024 or digest(read_bounded(request, JSON_LIMIT)) != manifest.get("intent_sha256"):
+    if original != manifest.get("intent_sha256") or digest(read_bounded(request, JSON_LIMIT)) != original:
         raise ValidationError("Transaction ID conflict: the original intent differs or is unavailable")
     if status == "committed":
         return _replay_receipt(root, folder, manifest)
@@ -595,9 +659,12 @@ def main() -> int:
     parser.add_argument("--check-type", choices=("check", "item-identification", "item-effect",
                                                  "item-curse-removal", "paid-reroll", "item-identification-reroll"))
     parser.add_argument("--reason")
+    parser.add_argument("--intent-sha256", type=str.lower, help="Expected SHA-256 of the exact intent.json bytes")
     arguments = parser.parse_args()
     try:
         root = arguments.root.resolve(strict=True)
+        if arguments.intent_sha256 is not None and arguments.operation != "commit-intent":
+            raise ValidationError("--intent-sha256 requires commit-intent")
         if arguments.operation == "begin":
             result = begin(root, arguments.transaction_id)
         elif arguments.operation != "resolve-check":
@@ -617,7 +684,7 @@ def main() -> int:
                                    arguments.dc, arguments.reroll_origin, arguments.actor,
                                    arguments.resolution, arguments.visibility, arguments.check_type)
         elif arguments.operation == "commit-intent":
-            result = commit_intent(root, arguments.transaction_id)
+            result = commit_intent(root, arguments.transaction_id, expected_intent_sha256=arguments.intent_sha256)
         elif arguments.operation == "abort":
             result = abort(root, folder, arguments.reason or "")
         elif arguments.operation == "prepare":

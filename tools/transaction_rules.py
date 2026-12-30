@@ -84,6 +84,31 @@ def save_sections(data: bytes) -> dict[str, str]:
     return _sections(data.decode("utf-8"), "Save", SAVE_SECTIONS, "SAVE.md")
 
 
+def check_receipt_save(root: Path, folder: Path, manifest: dict) -> None:
+    """Bind a historical receipt to its own committed state, not today's campaign."""
+    raw = read_existing(root, f"transactions/{folder.name}/new/SAVE.md")
+    if raw is None or digest(raw) != manifest["files"]["SAVE.md"]["new"]:
+        raise ValidationError(f"Changed transaction copy: {folder.name}/new/SAVE.md")
+    save = save_sections(raw)
+    candidate = manifest["candidate"]
+    for key, label in (("campaign_id", "Campaign ID"), ("save_revision", "Save revision"),
+                       ("configuration_revision", "Campaign configuration revision"),
+                       ("workflow_stage", "Workflow stage"), ("campaign_status", "Campaign status"),
+                       ("active_adventure", "Active adventure"), ("adventure_candidate", "Adventure candidate")):
+        if str(candidate[key]) != field(save["Metadata"], label, "SAVE.md"):
+            raise ValidationError(f"Transaction receipt differs from SAVE.md: {folder.name}/{key}")
+    if (candidate["configuration_status"] == "setup-required") != (candidate["campaign_status"] == "setup-required"):
+        raise ValidationError(f"Transaction configuration status differs from SAVE.md: {folder.name}")
+    counts = {
+        "character_count": len(re.findall(r"(?m)^- Character: ", save["Player Characters"])),
+        "completed_adventures": len(re.findall(r"(?m)^- Adventure: ", save["Adventure Ledger"])),
+        "item_truth_count": len(parse_item_truth_registry(save["DM Private State"])),
+        "item_effect_event_count": len(parse_item_effect_ledger(save["DM Private State"])),
+    }
+    if any(candidate[key] != number for key, number in counts.items()):
+        raise ValidationError(f"Transaction receipt counts differ from SAVE.md: {folder.name}")
+
+
 def save_truths(data: bytes) -> dict[str, dict[str, object]]:
     return parse_item_truth_registry(save_sections(data)["DM Private State"])
 
