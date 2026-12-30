@@ -1,0 +1,1089 @@
+"""Render a compact semantic V4 intent into a candidate transaction package."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from state_commit import (
+    check_mechanic,
+    expected_effect_event,
+    item_curse_status,
+    precheck_reroll,
+    prepared_manifest,
+    read_existing,
+    recorded_rolls,
+    roll_audit,
+    transaction_folder,
+    validate_inventory_operation,
+    write_durable,
+)
+from v4_core import (
+    ADVENTURE_SECTIONS,
+    CHARACTER_ID,
+    CHARACTER_SECTIONS,
+    EQUIPMENT_SLOTS,
+    RECENT_CONTEXT_MAX_CHARS,
+    SAVE_SECTIONS,
+    ValidationError,
+    _safe_path,
+    _sections,
+    catalog_definition,
+    currency_events,
+    dm_private_sections,
+    field,
+    format_item_grants,
+    identified_projection,
+    inventory_events,
+    parse_equipment,
+    parse_item_effect_ledger,
+    parse_item_truth_registry,
+    parse_items,
+    parse_reward_item_truths,
+    reward_grants,
+    validate,
+)
+
+
+TOP_LEVEL_FIELDS = {
+    "schema_version", "expected_configuration_revision", "expected_save_revision", "reason",
+    "transition", "mutations", "mechanic", "new_items", "item_truths",
+}
+REQUIRED_FIELDS = {
+    "schema_version", "expected_configuration_revision", "expected_save_revision", "reason",
+    "transition", "mutations",
+}
+SCENE_FIELDS = {"Location", "Situation", "Visible entities", "Immediate dangers"}
+COMBAT_FIELDS = {"Status", "Round", "Turn", "Initiative", "Participants", "Situation"}
+CHARACTER_FIELD_ALLOWLIST = {
+    "Abilities and Proficiencies": {
+        "Strength", "Dexterity", "Constitution", "Intelligence", "Wisdom", "Charisma",
+        "Proficiency bonus", "Saving throws", "Skills", "Passive Perception", "Languages",
+        "Other proficiencies",
+    },
+    "Combat": {
+        "AC", "Initiative modifier", "Speed", "HP (current / max)", "Temporary HP",
+        "Hit Dice (current / max)", "Death saves", "Exhaustion", "Senses", "Damage resistances",
+        "Damage immunities", "Damage vulnerabilities", "Condition immunities",
+    },
+    "Spells": {
+        "Spellcasting", "Spellcasting ability", "Spell save DC", "Spell attack bonus", "Spell slots",
+        "Cantrips", "Known/prepared spells", "Concentration",
+    },
+}
+NEW_ITEM_REQUIRED_FIELDS = {
+    "id", "name", "identification", "enchanted", "cursed", "curse_status", "binding",
+    "removal_rule", "category", "stackable", "equippable", "slot", "description",
+    "rules_effect", "state_effect", "behavior_effect", "modifiers", "suggested_interaction",
+}
+NEW_ITEM_FIELDS = NEW_ITEM_REQUIRED_FIELDS | {"quantity"}
+ITEM_TRUTH_FIELDS = {
+    "id", "name", "enchanted", "cursed", "binding", "removal_mode", "removal_rule",
+    "removal_check", "removal_dc", "removal_scope", "category", "stackable", "equippable",
+    "slot", "description", "rules_effect", "state_effect", "behavior_effect", "modifiers",
+    "suggested_interaction", "basis", "base_dc", "knowledge", "effects", "attempts",
+}
+ITEM_EFFECT_FIELDS = {
+    "id", "trigger", "trigger_detail", "frequency", "resolution", "save_check", "dc",
+    "automatic_effect", "success_effect", "failure_effect", "automatic_hint", "success_hint",
+    "failure_hint", "activates_curse",
+}
+IDENTIFICATION_ATTEMPT_FIELDS = {
+    "tx", "actor", "approach", "mode", "check", "modifier", "dc", "resolution", "roll",
+    "outcome", "reroll_of",
+}
+
+
+def compact_json(value: object) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def checked_text(value: object, label: str, *, maximum: int = 8192) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > maximum or any(token in value for token in ("\r", "\n")):
+        raise ValidationError(f"Invalid {label}")
+    return value.strip()
+
+
+def set_field(document: str, key: str, value: object, relative: str) -> str:
+    rendered = str(value)
+    if "\n" in rendered or "\r" in rendered or len(rendered) > 8192:
+        raise ValidationError(f"Invalid field value: {relative}/{key}")
+    pattern = rf"(?m)^- {re.escape(key)}:[ \t]*(.*)$"
+    updated, count = re.subn(pattern, f"- {key}: {rendered}", document)
+    if count != 1:
+        raise ValidationError(f"Field {key} occurs {count} times: {relative}")
+    return updated
+
+
+def replace_section(document: str, heading: str, content: str, headings: tuple[str, ...], relative: str) -> str:
+    if heading not in headings or not content.strip():
+        raise ValidationError(f"Invalid section replacement: {relative}/{heading}")
+    index = headings.index(heading)
+    start_marker = f"## {heading}\n"
+    start = document.index(start_marker) + len(start_marker)
+    end = document.index(f"## {headings[index + 1]}\n", start) if index + 1 < len(headings) else len(document)
+    suffix = document[end:]
+    return document[:start] + "\n" + content.strip() + "\n\n" + suffix.lstrip("\n")
+
+
+def replace_subsection(section: str, heading: str, content: str, allowed: tuple[str, ...], relative: str) -> str:
+    if heading not in allowed or not content.strip():
+        raise ValidationError(f"Invalid subsection replacement: {relative}/{heading}")
+    index = allowed.index(heading)
+    marker = f"### {heading}\n"
+    start = section.index(marker) + len(marker)
+    end = section.index(f"### {allowed[index + 1]}\n", start) if index + 1 < len(allowed) else len(section)
+    return section[:start] + "\n" + content.strip() + "\n\n" + section[end:].lstrip("\n")
+
+
+def append_list_line(section: str, line: str) -> str:
+    if section == "none":
+        return line
+    return section.rstrip() + "\n" + line
+
+
+def remove_list_line(section: str, line: str) -> str:
+    lines = section.splitlines()
+    if lines.count(line) != 1:
+        raise ValidationError("List entry to remove is missing or duplicated")
+    lines.remove(line)
+    return "\n".join(lines) if lines else "none"
+
+
+def format_modifiers(modifiers: object) -> str:
+    if modifiers is None:
+        return "hidden"
+    if not isinstance(modifiers, dict):
+        raise ValidationError("Invalid item modifiers")
+    if not modifiers:
+        return "none"
+    return ",".join(f"{key}={int(value):+d}" for key, value in modifiers.items())
+
+
+def format_item(item: dict[str, object], quantity: int, *, reward: bool = False) -> str:
+    item_id = str(item["id"])
+    heading = "Reward Item" if reward else "Item"
+    lines = [
+        f"### {heading} {item_id}",
+        f"- Item ID: {item_id}",
+        f"- Name: {item['name']}",
+        f"- Identification status: {item['identification']}",
+        f"- Enchanted: {item['enchanted']}",
+        f"- Cursed: {item['cursed']}",
+        f"- Curse status: {item['curse_status']}",
+        f"- Binding: {item['binding']}",
+        f"- Removal rule: {item['removal_rule']}",
+        f"- Category: {item['category']}",
+    ]
+    if not reward:
+        lines.append(f"- Quantity: {quantity}")
+    lines.extend([
+        f"- Stackable: {'yes' if item['stackable'] else 'no'}",
+        f"- Equippable: {'yes' if item['equippable'] else 'no'}",
+        f"- Slot: {item['slot']}",
+        f"- Description: {item['description']}",
+        f"- Rules effect: {item['rules_effect']}",
+        f"- State effect: {item['state_effect']}",
+        f"- Behavior effect: {item['behavior_effect']}",
+        f"- Modifiers: {format_modifiers(item['modifiers'])}",
+        f"- Suggested interaction: {item['suggested_interaction']}",
+    ])
+    return "\n".join(lines)
+
+
+def format_inventory(items: dict[str, dict[str, object]]) -> str:
+    if not items:
+        return "none"
+    return "\n\n".join(format_item(item, int(item["quantity"])) for item in items.values())
+
+
+def format_equipment(equipment: dict[str, str]) -> str:
+    if not equipment:
+        return "none"
+    ordered = sorted(equipment.items(), key=lambda pair: EQUIPMENT_SLOTS.index(pair[1]))
+    return "\n".join(f"- Equipped: {item_id} | slot: {slot}" for item_id, slot in ordered)
+
+
+def format_inventory_events(events: list[dict[str, object]]) -> str:
+    if not events:
+        return "none"
+    return "\n".join(
+        f"- Event: tx={event['tx']}; op={event['op']}; item={event['item']}; "
+        f"quantity-change={int(event['change']):+d}; peer={event['peer'] or 'none'}"
+        for event in events
+    )
+
+
+def format_currency_events(opening: int | None, events: list[tuple[str, str, int]]) -> str:
+    lines = [f"- Opening GP: {'not-set' if opening is None else opening}",
+             f"- Event history: {'listed' if events else 'none'}"]
+    lines.extend(f"- Event: tx={tx}; kind={kind}; gp={amount:+d}" for tx, kind, amount in events)
+    return "\n".join(lines)
+
+
+def format_attempt(attempt: dict[str, object]) -> str:
+    modifier = "none" if attempt["modifier"] is None else f"{int(attempt['modifier']):+d}"
+    dc = "none" if attempt["dc"] is None else str(attempt["dc"])
+    reroll = attempt["reroll_of"] or "none"
+    return (f"- Attempt: tx={attempt['tx']}; actor={attempt['actor']}; approach={attempt['approach']}; "
+            f"mode={attempt['mode']}; check={attempt['check']}; modifier={modifier}; dc={dc}; "
+            f"resolution={attempt['resolution']}; roll={attempt['roll']}; outcome={attempt['outcome']}; "
+            f"reroll-of={reroll}")
+
+
+def format_truth(truth: dict[str, object]) -> str:
+    effects = truth["effects"]
+    attempts = truth["attempts"]
+    if not isinstance(effects, dict) or not isinstance(attempts, list):
+        raise ValidationError("Invalid Item Truth collections")
+    lines = [
+        f"#### Item Truth {truth['id']}",
+        f"- Item ID: {truth['id']}",
+        f"- Name: {truth['name']}",
+        f"- Enchanted: {truth['enchanted']}",
+        f"- Cursed: {truth['cursed']}",
+        f"- Binding: {truth['binding']}",
+        f"- Removal mode: {truth['removal_mode']}",
+        f"- Removal rule: {truth['removal_rule']}",
+        f"- Removal check: {truth['removal_check']}",
+        f"- Removal DC: {'none' if truth['removal_dc'] is None else truth['removal_dc']}",
+        f"- Removal scope: {truth['removal_scope']}",
+        f"- Category: {truth['category']}",
+        f"- Stackable: {'yes' if truth['stackable'] else 'no'}",
+        f"- Equippable: {'yes' if truth['equippable'] else 'no'}",
+        f"- Slot: {truth['slot']}",
+        f"- Description: {truth['description']}",
+        f"- Rules effect: {truth['rules_effect']}",
+        f"- State effect: {truth['state_effect']}",
+        f"- Behavior effect: {truth['behavior_effect']}",
+        f"- Modifiers: {format_modifiers(truth['modifiers'])}",
+        f"- Suggested interaction: {truth['suggested_interaction']}",
+        f"- Identification basis: {truth['basis']}",
+        f"- Base DC: {truth['base_dc']}",
+        f"- Knowledge status: {truth['knowledge']}",
+        f"- Effect roster: {'listed' if effects else 'none'}",
+        f"- Attempt history: {'listed' if attempts else 'none'}",
+    ]
+    lines.extend("- Effect: " + json.dumps(effect, ensure_ascii=False, separators=(",", ":"))
+                 for effect in effects.values())
+    lines.extend(format_attempt(attempt) for attempt in attempts)
+    return "\n".join(lines)
+
+
+def format_truths(truths: dict[str, dict[str, object]]) -> str:
+    return "\n\n".join(format_truth(truth) for truth in truths.values()) if truths else "none"
+
+
+def format_effect_events(events: list[dict[str, object]]) -> str:
+    if not events:
+        return "none"
+    return "\n".join(
+        f"- Effect Event: tx={event['tx']}; op={event['op']}; actor={event['actor']}; "
+        f"item={event['item']}; effect={event['effect']}; trigger={event['trigger']}; "
+        f"outcome={event['outcome']}; resolution={event['resolution']}; roll={event['roll']}"
+        for event in events
+    )
+
+
+def update_dm_state(save_text: str, *, truths: dict[str, dict[str, object]] | None = None,
+                    effects: list[dict[str, object]] | None = None) -> str:
+    save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+    dm = save["DM Private State"]
+    headings = ("Item Truth Registry", "Item Effect Ledger", "Secret Facts", "Clocks", "NPC Intentions", "Plans")
+    if truths is not None:
+        dm = replace_subsection(dm, "Item Truth Registry", format_truths(truths), headings, "SAVE.md")
+    if effects is not None:
+        dm = replace_subsection(dm, "Item Effect Ledger", format_effect_events(effects), headings, "SAVE.md")
+    return replace_section(save_text, "DM Private State", dm, SAVE_SECTIONS, "SAVE.md")
+
+
+def roster_ids(save_text: str) -> list[str]:
+    return re.findall(r"(?m)^- Character: (pc-[a-z0-9-]+) \| revision: [0-9]+ \| sha256: [0-9a-f]{64}$", save_text)
+
+
+def character_sections(text: str, actor: str) -> dict[str, str]:
+    return _sections(text, f"Character {actor}", CHARACTER_SECTIONS, f"characters/{actor}.md")
+
+
+def update_character_section(text: str, actor: str, heading: str, content: str) -> str:
+    return replace_section(text, heading, content, CHARACTER_SECTIONS, f"characters/{actor}.md")
+
+
+def apply_modifier_delta(text: str, actor: str, modifiers: dict[str, int], direction: int) -> str:
+    sections = character_sections(text, actor)
+    ability_fields = {
+        "strength": "Strength", "dexterity": "Dexterity", "constitution": "Constitution",
+        "intelligence": "Intelligence", "wisdom": "Wisdom", "charisma": "Charisma",
+    }
+    for key, label in ability_fields.items():
+        if key in modifiers:
+            current = int(field(sections["Abilities and Proficiencies"], label, f"characters/{actor}.md"))
+            text = set_field(text, label, current + direction * int(modifiers[key]), f"characters/{actor}.md")
+    combat_fields = {"ac": "AC", "initiative": "Initiative modifier", "speed": "Speed"}
+    for key, label in combat_fields.items():
+        if key in modifiers:
+            current = int(field(character_sections(text, actor)["Combat"], label, f"characters/{actor}.md"))
+            value = current + direction * int(modifiers[key])
+            text = set_field(text, label, f"{value:+d}" if key == "initiative" else value, f"characters/{actor}.md")
+    if "max-hp" in modifiers:
+        combat = character_sections(text, actor)["Combat"]
+        current, maximum = (int(value) for value in field(combat, "HP (current / max)", f"characters/{actor}.md").split(" / "))
+        maximum += direction * int(modifiers["max-hp"])
+        if maximum < 1:
+            raise ValidationError("Equipment would reduce maximum HP below one")
+        text = set_field(text, "HP (current / max)", f"{min(current, maximum)} / {maximum}", f"characters/{actor}.md")
+    return text
+
+
+def append_inventory_event(events: list[dict[str, object]], transaction_id: str, operation: dict) -> None:
+    events.append({"tx": transaction_id, "op": operation["op"], "item": operation["item"],
+                   "change": operation["quantity_change"], "peer": operation["peer"]})
+
+
+def normalized_new_items(intent: dict) -> dict[str, dict[str, object]]:
+    raw = intent.get("new_items", [])
+    if not isinstance(raw, list):
+        raise ValidationError("new_items must be a list")
+    result: dict[str, dict[str, object]] = {}
+    for candidate in raw:
+        if (not isinstance(candidate, dict) or not NEW_ITEM_REQUIRED_FIELDS <= set(candidate) or
+                set(candidate) - NEW_ITEM_FIELDS or not isinstance(candidate.get("id"), str) or
+                candidate["id"] in result):
+            raise ValidationError("Invalid or duplicate new item")
+        item_id = candidate["id"]
+        parsed = parse_items(format_item(candidate, int(candidate.get("quantity", 1))), "intent.json")
+        result[item_id] = parsed[item_id]
+    return result
+
+
+def normalized_new_truths(intent: dict) -> dict[str, dict[str, object]]:
+    raw = intent.get("item_truths", [])
+    if not isinstance(raw, list):
+        raise ValidationError("item_truths must be a list")
+    if not raw:
+        return {}
+    for candidate in raw:
+        if (not isinstance(candidate, dict) or set(candidate) != ITEM_TRUTH_FIELDS or
+                not isinstance(candidate["effects"], dict) or not isinstance(candidate["attempts"], list)):
+            raise ValidationError("Invalid item_truths entry")
+        if any(not isinstance(effect, dict) or set(effect) != ITEM_EFFECT_FIELDS
+               for effect in candidate["effects"].values()):
+            raise ValidationError("Invalid item truth effect shape")
+        if any(not isinstance(attempt, dict) or set(attempt) != IDENTIFICATION_ATTEMPT_FIELDS
+               for attempt in candidate["attempts"]):
+            raise ValidationError("Invalid item truth attempt shape")
+    body = "\n\n".join(format_truth(candidate) for candidate in raw)
+    wrapped = ("### Item Truth Registry\n\n" + body + "\n\n### Item Effect Ledger\n\nnone\n\n"
+               "### Secret Facts\n\nnone\n\n### Clocks\n\nnone\n\n### NPC Intentions\n\nnone\n\n### Plans\n\nnone")
+    return parse_item_truth_registry(wrapped, "intent.json")
+
+
+def global_item_catalog(characters: dict[str, str]) -> dict[str, dict[str, object]]:
+    result: dict[str, dict[str, object]] = {}
+    for actor, text in characters.items():
+        items = parse_items(character_sections(text, actor)["Inventory"], f"characters/{actor}.md")
+        for item_id, item in items.items():
+            if item_id in result and catalog_definition(result[item_id]) != catalog_definition(item):
+                raise ValidationError("Existing item catalog is inconsistent")
+            result[item_id] = item
+    return result
+
+
+def refresh_curse_statuses(characters: dict[str, str], item_id: str, truth: dict[str, object],
+                           effects: list[dict[str, object]]) -> set[str]:
+    """Reproject only visible statuses, never reveal or re-equip an item."""
+    changed = set()
+    for actor, text in characters.items():
+        items = parse_items(character_sections(text, actor)["Inventory"], f"characters/{actor}.md")
+        item = items.get(item_id)
+        if item is None or item["identification"] != "identified":
+            continue
+        status = item_curse_status(item_id, actor, truth, effects)
+        if item["curse_status"] != status:
+            item["curse_status"] = status
+            characters[actor] = update_character_section(text, actor, "Inventory", format_inventory(items))
+            changed.add(actor)
+    return changed
+
+
+def apply_inventory_operations(transaction_id: str, operations: list[dict], characters: dict[str, str],
+                               truths: dict[str, dict[str, object]], new_items: dict[str, dict[str, object]]) -> set[str]:
+    catalog = global_item_catalog(characters)
+    catalog.update(new_items)
+    changed: set[str] = set()
+    for actor in dict.fromkeys(str(operation["actor"]) for operation in operations):
+        if actor not in characters:
+            raise ValidationError("Inventory operation references unknown actor")
+        relative = f"characters/{actor}.md"
+        text = characters[actor]
+        sections = character_sections(text, actor)
+        items = parse_items(sections["Inventory"], relative)
+        equipment = parse_equipment(sections["Equipment"], items, relative)
+        events = inventory_events(sections["Inventory Events"], relative)
+        for operation in [candidate for candidate in operations if candidate["actor"] == actor]:
+            item_id, action, delta = operation["item"], operation["op"], int(operation["quantity_change"])
+            if action in {"acquire", "transfer-in"} and item_id not in items:
+                if item_id not in catalog:
+                    raise ValidationError(f"Inventory addition lacks item definition: {item_id}")
+                items[item_id] = dict(catalog[item_id])
+                items[item_id]["quantity"] = 0
+            if item_id not in items:
+                raise ValidationError(f"Inventory operation references unowned item: {item_id}")
+            if action == "equip":
+                modifiers = items[item_id]["modifiers"]
+                if modifiers is None:
+                    if item_id not in truths:
+                        raise ValidationError("Unidentified equipment lacks Item Truth")
+                    modifiers = truths[item_id]["modifiers"]
+                equipment[item_id] = str(items[item_id]["slot"])
+                text = apply_modifier_delta(text, actor, modifiers, 1)
+            elif action == "unequip":
+                modifiers = items[item_id]["modifiers"]
+                if modifiers is None:
+                    if item_id not in truths:
+                        raise ValidationError("Unidentified equipment lacks Item Truth")
+                    modifiers = truths[item_id]["modifiers"]
+                if item_id not in equipment:
+                    raise ValidationError("Cannot unequip inactive item")
+                del equipment[item_id]
+                text = apply_modifier_delta(text, actor, modifiers, -1)
+            items[item_id]["quantity"] = int(items[item_id]["quantity"]) + delta
+            if int(items[item_id]["quantity"]) < 0:
+                raise ValidationError("Inventory quantity would become negative")
+            if int(items[item_id]["quantity"]) == 0:
+                if item_id in equipment:
+                    raise ValidationError("Cannot remove an equipped item")
+                del items[item_id]
+            append_inventory_event(events, transaction_id, operation)
+        text = update_character_section(text, actor, "Inventory", format_inventory(items))
+        text = update_character_section(text, actor, "Equipment", format_equipment(equipment))
+        text = update_character_section(text, actor, "Inventory Events", format_inventory_events(events))
+        characters[actor] = text
+        changed.add(actor)
+    return changed
+
+
+def replace_scene_field(save_text: str, scene_id: str, key: str, value: str) -> str:
+    save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+    scenes = save["Current Scenes"]
+    marker = f"### Scene {scene_id}\n"
+    if marker not in scenes:
+        raise ValidationError("Unknown scene")
+    start = scenes.index(marker)
+    following = re.search(r"(?m)^### Scene ", scenes[start + len(marker):])
+    end = start + len(marker) + following.start() if following else len(scenes)
+    block = scenes[start:end]
+    updated = set_field(block, key, value, "SAVE.md")
+    scenes = scenes[:start] + updated + scenes[end:]
+    return replace_section(save_text, "Current Scenes", scenes, SAVE_SECTIONS, "SAVE.md")
+
+
+def apply_mutations(save_text: str, characters: dict[str, str], mutations: object) -> tuple[str, set[str], str | None]:
+    if not isinstance(mutations, list) or len(mutations) > 64:
+        raise ValidationError("mutations must be a list with at most 64 entries")
+    changed: set[str] = set()
+    close_stage: str | None = None
+    for mutation in mutations:
+        if not isinstance(mutation, dict) or not isinstance(mutation.get("op"), str):
+            raise ValidationError("Invalid mutation")
+        operation = mutation["op"]
+        if operation in {"scene-set", "recent-context-set"}:
+            expected = {"op", "scene", "value"} | ({"field"} if operation == "scene-set" else set())
+            if set(mutation) != expected:
+                raise ValidationError("Invalid scene mutation shape")
+            key = mutation.get("field", "Recent context")
+            if key not in SCENE_FIELDS | {"Recent context"}:
+                raise ValidationError("Scene field is not allowlisted")
+            if (key == "Recent context" and isinstance(mutation.get("value"), str) and
+                    len(mutation["value"]) > RECENT_CONTEXT_MAX_CHARS):
+                raise ValidationError(
+                    f"Recent context exceeds {RECENT_CONTEXT_MAX_CHARS} characters: SAVE.md"
+                )
+            maximum = RECENT_CONTEXT_MAX_CHARS if key == "Recent context" else 8192
+            save_text = replace_scene_field(save_text, checked_text(mutation["scene"], "scene ID", maximum=64),
+                                            str(key), checked_text(mutation["value"], "scene value", maximum=maximum))
+        elif operation in {"hp-delta", "temporary-hp-set"}:
+            required = {"op", "actor", "value"}
+            if set(mutation) != required or type(mutation["value"]) is not int:
+                raise ValidationError("Invalid HP mutation")
+            actor = str(mutation["actor"])
+            if actor not in characters:
+                raise ValidationError("Unknown mutation actor")
+            text = characters[actor]
+            combat = character_sections(text, actor)["Combat"]
+            if operation == "hp-delta":
+                current, maximum = (int(value) for value in field(combat, "HP (current / max)", f"characters/{actor}.md").split(" / "))
+                current = max(0, min(maximum, current + int(mutation["value"])))
+                text = set_field(text, "HP (current / max)", f"{current} / {maximum}", f"characters/{actor}.md")
+            else:
+                if int(mutation["value"]) < 0:
+                    raise ValidationError("Temporary HP cannot be negative")
+                text = set_field(text, "Temporary HP", mutation["value"], f"characters/{actor}.md")
+            characters[actor] = text
+            changed.add(actor)
+        elif operation == "character-death":
+            if (set(mutation) != {"op", "actor"} or not isinstance(mutation["actor"], str) or
+                    mutation["actor"] not in characters):
+                raise ValidationError("Invalid character death")
+            actor = mutation["actor"]
+            relative = f"characters/{actor}.md"
+            sections = character_sections(characters[actor], actor)
+            if (field(sections["Metadata"], "Character status", relative) != "ready" or
+                    not field(sections["Combat"], "HP (current / max)", relative).startswith("0 / ")):
+                raise ValidationError("Death requires a ready character at zero HP")
+            characters[actor] = set_field(characters[actor], "Character status", "dead", relative)
+            changed.add(actor)
+        elif operation == "character-field-set":
+            if set(mutation) != {"op", "actor", "section", "field", "value"}:
+                raise ValidationError("Invalid character-field-set mutation")
+            actor, section, key = str(mutation["actor"]), str(mutation["section"]), str(mutation["field"])
+            if actor not in characters or key not in CHARACTER_FIELD_ALLOWLIST.get(section, set()):
+                raise ValidationError("Character field is not allowlisted")
+            characters[actor] = set_field(characters[actor], key, checked_text(mutation["value"], "character field"),
+                                          f"characters/{actor}.md")
+            changed.add(actor)
+        elif operation == "resource-set":
+            if set(mutation) != {"op", "actor", "resource", "value"}:
+                raise ValidationError("Invalid resource-set mutation")
+            actor = str(mutation["actor"])
+            if actor not in characters:
+                raise ValidationError("Unknown resource actor")
+            name = checked_text(mutation["resource"], "resource name", maximum=100)
+            value_text = checked_text(mutation["value"], "resource value", maximum=500)
+            if ":" in name:
+                raise ValidationError("Invalid resource name")
+            sections = character_sections(characters[actor], actor)
+            resources = sections["Resources"]
+            line_value = f"- {name}: {value_text}"
+            if resources == "none":
+                resources = line_value
+            elif re.search(rf"(?m)^- {re.escape(name)}: ", resources):
+                resources = re.sub(rf"(?m)^- {re.escape(name)}: .*$", line_value, resources)
+            else:
+                resources += "\n" + line_value
+            characters[actor] = update_character_section(characters[actor], actor, "Resources", resources)
+            changed.add(actor)
+        elif operation in {"condition-add", "condition-remove"}:
+            if set(mutation) != {"op", "actor", "condition"}:
+                raise ValidationError("Invalid condition mutation")
+            actor = str(mutation["actor"])
+            if actor not in characters:
+                raise ValidationError("Unknown condition actor")
+            entry = "- " + checked_text(mutation["condition"], "condition", maximum=1000).removeprefix("- ")
+            conditions = character_sections(characters[actor], actor)["Conditions and Effects"]
+            if operation == "condition-add":
+                if entry in conditions.splitlines():
+                    raise ValidationError("Condition is already present")
+                conditions = append_list_line(conditions, entry)
+            else:
+                conditions = remove_list_line(conditions, entry)
+            characters[actor] = update_character_section(characters[actor], actor, "Conditions and Effects", conditions)
+            changed.add(actor)
+        elif operation == "combat-end":
+            if set(mutation) != {"op"}:
+                raise ValidationError("Invalid combat end")
+            save_text = replace_section(save_text, "Active Combat", "- Status: inactive", SAVE_SECTIONS, "SAVE.md")
+        elif operation == "active-combat-set":
+            if set(mutation) != {"op", "field", "value"} or mutation["field"] not in COMBAT_FIELDS:
+                raise ValidationError("Invalid active-combat-set mutation")
+            save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+            combat = save["Active Combat"]
+            key, value_text = str(mutation["field"]), checked_text(mutation["value"], "combat value")
+            if key == "Status" and value_text == "inactive":
+                combat = "- Status: inactive"
+            elif re.search(rf"(?m)^- {re.escape(key)}: ", combat):
+                combat = re.sub(rf"(?m)^- {re.escape(key)}: .*$", f"- {key}: {value_text}", combat)
+            else:
+                combat += f"\n- {key}: {value_text}"
+            save_text = replace_section(save_text, "Active Combat", combat, SAVE_SECTIONS, "SAVE.md")
+        elif operation == "world-consequence-add":
+            if set(mutation) != {"op", "value"}:
+                raise ValidationError("Invalid world consequence mutation")
+            save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+            world = save["Active World State"]
+            headings = ("Facts", "Important NPCs", "Consequences", "Operational Notes")
+            start = world.index("### Consequences\n") + len("### Consequences\n")
+            end = world.index("### Operational Notes\n", start)
+            body = world[start:end].strip()
+            body = append_list_line(body, "- Consequence: " + checked_text(mutation["value"], "world consequence"))
+            world = replace_subsection(world, "Consequences", body, headings, "SAVE.md")
+            save_text = replace_section(save_text, "Active World State", world, SAVE_SECTIONS, "SAVE.md")
+        elif operation == "workflow-stage-set":
+            if set(mutation) != {"op", "value"} or mutation["value"] not in {"between-adventures", "complete"}:
+                raise ValidationError("Invalid workflow-stage-set mutation")
+            close_stage = str(mutation["value"])
+        else:
+            raise ValidationError(f"Unknown semantic mutation: {operation}")
+    return save_text, changed, close_stage
+
+
+def generic_transition(transition: object) -> str:
+    if not isinstance(transition, dict) or not transition or len(transition) > 12:
+        raise ValidationError("Invalid structured transition")
+    ordered: list[str] = []
+    for key, value in transition.items():
+        if not isinstance(key, str) or re.fullmatch(r"[a-z][a-z0-9-]{0,62}", key) is None:
+            raise ValidationError("Invalid transition key")
+        text = str(value)
+        if not text or len(text) > 1000 or any(token in text for token in (";", "=", "\r", "\n")):
+            raise ValidationError("Invalid transition value")
+        ordered.append(f"{key}={text}")
+    return "; ".join(ordered)
+
+
+def audited_transition(text: str, record: dict, transaction_id: str) -> str:
+    fields = dict(part.strip().split("=", 1) for part in text.split(";"))
+    for key, expected in roll_audit(record, transaction_id).items():
+        if key in fields and fields[key] != expected:
+            raise ValidationError(f"Transition {key} conflicts with recorded roll")
+        fields[key] = expected
+    return "; ".join(f"{key}={value}" for key, value in fields.items())
+
+
+def append_currency(text: str, actor: str, events_to_add: list[tuple[str, str, int]], final_gp: int) -> str:
+    sections = character_sections(text, actor)
+    opening, events = currency_events(sections["Currency Events"], f"characters/{actor}.md")
+    events.extend(events_to_add)
+    text = update_character_section(text, actor, "Currency Events", format_currency_events(opening, events))
+    return set_field(text, "GP", final_gp, f"characters/{actor}.md")
+
+
+def identification_attempt(mechanic: dict, transaction_id: str, rolls: list[dict], *, reroll_of: str | None = None,
+                           origin_mechanic: dict | None = None) -> dict[str, object]:
+    if reroll_of is not None:
+        assert origin_mechanic is not None
+        return {"tx": transaction_id, "actor": mechanic["actor"], "approach": origin_mechanic["approach"],
+                "mode": "check", "check": origin_mechanic["check"], "modifier": origin_mechanic["modifier"],
+                "dc": origin_mechanic["dc"], "resolution": mechanic["resolution"], "roll": rolls[0]["id"],
+                "outcome": mechanic["outcome"], "reroll_of": reroll_of}
+    if mechanic["mode"] == "automatic":
+        return {"tx": transaction_id, "actor": mechanic["actor"], "approach": mechanic["approach"],
+                "mode": "automatic", "check": "none", "modifier": None, "dc": None,
+                "resolution": "none", "roll": "none", "outcome": "success", "reroll_of": None}
+    return {"tx": transaction_id, "actor": mechanic["actor"], "approach": mechanic["approach"],
+            "mode": "check", "check": mechanic["check"], "modifier": mechanic["modifier"],
+            "dc": mechanic["dc"], "resolution": mechanic["resolution"], "roll": rolls[0]["id"],
+            "outcome": mechanic["outcome"], "reroll_of": None}
+
+
+def apply_identification(transaction_id: str, mechanic: dict, rolls: list[dict], save_text: str,
+                         characters: dict[str, str], *, reroll_of: str | None = None,
+                         origin_mechanic: dict | None = None) -> tuple[str, set[str], str]:
+    actor, item_id, outcome = mechanic["actor"], mechanic["item"], mechanic.get("outcome", "success")
+    save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+    truths = parse_item_truth_registry(save["DM Private State"])
+    effects = parse_item_effect_ledger(save["DM Private State"])
+    if item_id not in truths or truths[item_id]["knowledge"] != "unidentified":
+        raise ValidationError("Identification lacks unresolved Item Truth")
+    attempt = identification_attempt(mechanic, transaction_id, rolls, reroll_of=reroll_of,
+                                     origin_mechanic=origin_mechanic)
+    truths[item_id]["attempts"].append(attempt)
+    if outcome == "success":
+        truths[item_id]["knowledge"] = "identified"
+    owners = []
+    for owner, text in characters.items():
+        if item_id in parse_items(character_sections(text, owner)["Inventory"], f"characters/{owner}.md"):
+            owners.append(owner)
+    if actor not in owners:
+        raise ValidationError("Identification actor does not own the item")
+    changed_owners = owners if outcome == "success" else [actor]
+    for owner in changed_owners:
+        text = characters[owner]
+        sections = character_sections(text, owner)
+        items = parse_items(sections["Inventory"], f"characters/{owner}.md")
+        equipment = parse_equipment(sections["Equipment"], items, f"characters/{owner}.md")
+        events = inventory_events(sections["Inventory Events"], f"characters/{owner}.md")
+        if outcome == "success":
+            quantity = int(items[item_id]["quantity"])
+            items[item_id] = identified_projection(truths[item_id], item_curse_status(item_id, owner, truths[item_id], effects))
+            items[item_id]["quantity"] = quantity
+        events.append({"tx": transaction_id, "op": f"identify-{outcome}", "item": item_id,
+                       "change": 0, "peer": None})
+        text = update_character_section(text, owner, "Inventory", format_inventory(items))
+        text = update_character_section(text, owner, "Equipment", format_equipment(equipment))
+        text = update_character_section(text, owner, "Inventory Events", format_inventory_events(events))
+        characters[owner] = text
+    save_text = update_dm_state(save_text, truths=truths)
+    if reroll_of is not None:
+        transition = (f"origin-tx={reroll_of}; resolution={mechanic['resolution']}; old-roll={origin_mechanic['_old_roll']}; "
+                      f"roll={rolls[0]['id']}; paid-reroll=used; reroll-cost=10 GP; actor={actor}; "
+                      f"item={item_id}; identification={outcome}")
+    elif mechanic["mode"] == "automatic":
+        transition = f"actor={actor}; item={item_id}; identification=success; automatic={mechanic['approach']}"
+    else:
+        transition = (f"actor={actor}; item={item_id}; identification={outcome}; resolution={mechanic['resolution']}; "
+                      f"roll={rolls[0]['id']}; paid-reroll={'available' if outcome == 'failure' else 'unavailable'}" +
+                      (f"; origin-tx={transaction_id}" if outcome == "failure" else ""))
+    return save_text, set(changed_owners), transition
+
+
+def apply_adventure_close(transaction_id: str, mechanic: dict, save_text: str, characters: dict[str, str],
+                          root: Path, close_stage: str | None) -> tuple[str, set[str], str]:
+    adventure_id, outcome = mechanic["adventure_id"], mechanic["result"]
+    relative = f"adventures/{adventure_id}.md"
+    adventure_data = read_existing(root, relative)
+    if adventure_data is None:
+        raise ValidationError("Active adventure document is missing")
+    adventure_text = adventure_data.decode("utf-8")
+    adventure = _sections(adventure_text, f"Adventure {adventure_id}", ADVENTURE_SECTIONS, relative)
+    participants = [item.strip() for item in field(adventure["Metadata"], "Participants", relative).split(",")]
+    grants = reward_grants(adventure["Rewards"], participants, relative)
+    reward_items = parse_items(adventure["Reward Items"], relative, reward=True)
+    reward_truths = parse_reward_item_truths(adventure["Reward Item Truths"], relative)
+    save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+    truths = parse_item_truth_registry(save["DM Private State"])
+    changed: set[str] = set()
+    for actor in participants:
+        grant = grants[(outcome, actor)]
+        text = characters[actor]
+        sections = character_sections(text, actor)
+        currencies = {match.group(1): int(match.group(2)) for match in
+                      re.finditer(r"(?m)^- (CP|SP|EP|GP|PP): (0|[1-9][0-9]*)$", sections["Currency"])}
+        text = append_currency(text, actor, [(transaction_id, "adventure-reward", int(grant["gp"]))],
+                               currencies["GP"] + int(grant["gp"]))
+        xp = field(character_sections(text, actor)["Identity"], "XP", f"characters/{actor}.md")
+        if xp != "not-applicable":
+            text = set_field(text, "XP", int(xp) + int(grant["xp"]), f"characters/{actor}.md")
+        current = character_sections(text, actor)
+        items = parse_items(current["Inventory"], f"characters/{actor}.md")
+        events = inventory_events(current["Inventory Events"], f"characters/{actor}.md")
+        for item_id, quantity in grant["items"].items():
+            if item_id in items:
+                items[item_id]["quantity"] = int(items[item_id]["quantity"]) + int(quantity)
+            else:
+                items[item_id] = dict(reward_items[item_id])
+                items[item_id]["quantity"] = int(quantity)
+            events.append({"tx": transaction_id, "op": "reward", "item": item_id,
+                           "change": int(quantity), "peer": None})
+            if item_id in reward_truths and item_id not in truths:
+                truths[item_id] = reward_truths[item_id]
+        text = update_character_section(text, actor, "Inventory", format_inventory(items))
+        text = update_character_section(text, actor, "Inventory Events", format_inventory_events(events))
+        awards = character_sections(text, actor)["Awards"]
+        award = (f"- Award: adventure={adventure_id}; result={outcome}; gp={grant['gp']}; xp={grant['xp']}; "
+                 f"items={format_item_grants(grant['items'])}; markers={','.join(grant['markers']) or 'none'}")
+        text = update_character_section(text, actor, "Awards", append_list_line(awards, award))
+        features = character_sections(text, actor)["Features"]
+        for marker in grant["markers"]:
+            features = append_list_line(features, f"- Reward marker ID: {marker}")
+        text = update_character_section(text, actor, "Features", features)
+        characters[actor] = text
+        changed.add(actor)
+    save_text = update_dm_state(save_text, truths=truths)
+    save_text = set_field(save_text, "Active adventure", "none", "SAVE.md")
+    save_text = set_field(save_text, "Active adventure sha256", "none", "SAVE.md")
+    next_stage = close_stage or "between-adventures"
+    save_text = set_field(save_text, "Workflow stage", next_stage, "SAVE.md")
+    if next_stage == "complete":
+        save_text = set_field(save_text, "Campaign status", "ended", "SAVE.md")
+    new_revision = int(field(_sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")["Metadata"],
+                             "Save revision", "SAVE.md")) + 1
+    ledger = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")["Adventure Ledger"]
+    entry = (f"- Adventure: {adventure_id} | result: {outcome} | reward: granted | "
+             f"save-revision: {new_revision} | sha256: {sha256(adventure_data)}")
+    save_text = replace_section(save_text, "Adventure Ledger", append_list_line(ledger, entry), SAVE_SECTIONS, "SAVE.md")
+    return save_text, changed, f"adventure={adventure_id}; result={outcome}; reward=granted"
+
+
+def load_intent(folder: Path) -> tuple[dict, bytes]:
+    path = folder / "intent.json"
+    if not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise ValidationError("Missing or oversized intent.json")
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise ValidationError("UTF-8 BOM is forbidden in intent.json")
+    intent = json.loads(raw.decode("utf-8"))
+    if (not isinstance(intent, dict) or not REQUIRED_FIELDS <= set(intent) or
+            set(intent) - TOP_LEVEL_FIELDS or intent["schema_version"] != 1):
+        raise ValidationError("Invalid intent shape")
+    if (type(intent["expected_configuration_revision"]) is not int or
+            type(intent["expected_save_revision"]) is not int or
+            not isinstance(intent["reason"], str) or not 1 <= len(intent["reason"]) <= 1000):
+        raise ValidationError("Invalid intent revisions or reason")
+    if "mechanic" in intent and not isinstance(intent["mechanic"], dict):
+        raise ValidationError("Invalid intent mechanic")
+    return intent, raw
+
+
+def render_record(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    if not path.is_file() or path.stat().st_size > 64 * 1024:
+        raise ValidationError("Invalid render manifest size")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(record, dict) or set(record) != {"intent_sha256", "rendered_at", "files"} or
+            not isinstance(record["files"], dict) or not isinstance(record["rendered_at"], str) or
+            re.fullmatch(r"[0-9a-f]{64}", str(record["intent_sha256"])) is None):
+        raise ValidationError("Invalid render manifest")
+    for name, expected in record["files"].items():
+        if (name not in {"proposal.json", "new/SAVE.md"} and
+                not (name.startswith("new/characters/") and name.endswith(".md") and
+                     CHARACTER_ID.fullmatch(name[15:-3]))):
+            raise ValidationError("Invalid render output path")
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValidationError("Invalid render output hash")
+    return record
+
+
+def render(root: Path, transaction_id: str) -> dict[str, object]:
+    folder = transaction_folder(root, transaction_id)
+    status_path = folder / "status"
+    status = status_path.read_text(encoding="ascii").strip() if status_path.is_file() else None
+    if status not in {None, "rolled"}:
+        raise ValidationError("Renderer may only update an open or rolled transaction")
+    intent, intent_raw = load_intent(folder)
+    intent_hash = sha256(intent_raw)
+    def output_path(name: str) -> Path:
+        return _safe_path(root, f"transactions/{transaction_id}/{name}", allow_missing=True)
+
+    prior_path = output_path("render.json")
+    prior = render_record(prior_path)
+    plan_path = output_path("render-pending.json")
+    pending = render_record(plan_path) or render_record(output_path("render-pending.json.tmp-v4"))
+    if pending and pending["intent_sha256"] != intent_hash:
+        raise ValidationError("Interrupted render requires its original intent")
+    if prior is not None:
+        for relative, expected in prior["files"].items():
+            path = output_path(relative)
+            actual = sha256(path.read_bytes()) if path.is_file() else None
+            if actual != expected and (not pending or actual != pending["files"].get(relative)):
+                raise ValidationError("Previously rendered output was changed manually")
+        if prior["intent_sha256"] == intent_hash and not pending:
+            return {"status": "rendered", "transaction": transaction_id, "files": prior["files"],
+                    "idempotent": True}
+
+    baseline_save = read_existing(root, "SAVE.md")
+    baseline_campaign = read_existing(root, "CAMPAIGN.md")
+    assert baseline_save is not None and baseline_campaign is not None
+    stage = field(_sections(baseline_save.decode("utf-8"), "Save", SAVE_SECTIONS, "SAVE.md")["Metadata"],
+                  "Workflow stage", "SAVE.md")
+    baseline = validate(root, turn=stage in {"playable", "playing"}, check_transactions=False)
+    if (baseline["configuration_revision"] != intent["expected_configuration_revision"] or
+            baseline["save_revision"] != intent["expected_save_revision"]):
+        raise ValidationError("FAIL: stale context")
+    record = recorded_rolls(root, folder)
+    if record and (record["configuration_revision"] != intent["expected_configuration_revision"] or
+                   record["save_revision"] != intent["expected_save_revision"]):
+        raise ValidationError("Durable rolls were recorded against another context")
+    rolls = record["rolls"] if record else []
+    rendered_at = pending["rendered_at"] if pending else datetime.now(timezone.utc).isoformat(timespec="seconds")
+    save_text = baseline_save.decode("utf-8")
+    characters = {
+        actor: read_existing(root, f"characters/{actor}.md").decode("utf-8")
+        for actor in roster_ids(save_text)
+    }
+    original_characters = dict(characters)
+    save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+    truths = parse_item_truth_registry(save["DM Private State"])
+    effects = parse_item_effect_ledger(save["DM Private State"])
+    new_items = normalized_new_items(intent)
+    new_truths = normalized_new_truths(intent)
+    for item_id in set(new_truths) & set(truths):
+        raise ValidationError(f"Intent attempts to replace existing Item Truth: {item_id}")
+    truths.update(new_truths)
+    if new_truths:
+        save_text = update_dm_state(save_text, truths=truths)
+
+    mechanic = intent.get("mechanic")
+    changed: set[str] = set()
+    transition_text: str | None = None
+    save_text, mutation_changes, close_stage = apply_mutations(save_text, characters, intent["mutations"])
+    changed |= mutation_changes
+    if stage == "playable":
+        save_text = set_field(save_text, "Workflow stage", "playing", "SAVE.md")
+    if mechanic is not None:
+        kind = mechanic.get("type")
+        if not rolls and (kind in {"paid-reroll", "item-identification-reroll"} or
+                          mechanic.get("mode") in {"check", "save"}):
+            raise ValidationError("This mechanic requires a recorded roll")
+        if kind == "inventory-change":
+            operations = [validate_inventory_operation(operation) for operation in mechanic.get("operations", [])]
+            changed |= apply_inventory_operations(transaction_id, operations, characters, truths, new_items)
+            for item_id in {op["item"] for op in operations if op["op"] in {"transfer-in", "acquire"}}:
+                if item_id in truths:
+                    changed |= refresh_curse_statuses(characters, item_id, truths[item_id], effects)
+        elif kind == "item-effect":
+            operations = [validate_inventory_operation(operation) for operation in mechanic.get("inventory_operations", [])]
+            changed |= apply_inventory_operations(transaction_id, operations, characters, truths, new_items)
+            truth = truths.get(mechanic.get("item"))
+            if truth is None or mechanic.get("effect") not in truth["effects"]:
+                raise ValidationError("Item effect references unknown truth/effect")
+            effect = truth["effects"][mechanic["effect"]]
+            roll_id = "none" if mechanic["mode"] == "automatic" else rolls[0]["id"]
+            effects.append(expected_effect_event(transaction_id, "trigger", mechanic["actor"], mechanic["item"],
+                                                  mechanic["effect"], mechanic["trigger"], mechanic["outcome"],
+                                                  mechanic["resolution"], roll_id))
+            if effect["activates_curse"] and item_curse_status(mechanic["item"], mechanic["actor"], truth, effects[:-1]) == "latent":
+                effects.append(expected_effect_event(transaction_id, "activate", mechanic["actor"], mechanic["item"],
+                                                      mechanic["effect"], mechanic["trigger"], "active",
+                                                      mechanic["resolution"], roll_id))
+            save_text = update_dm_state(save_text, effects=effects)
+            changed |= refresh_curse_statuses(characters, mechanic["item"], truth, effects)
+            transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; item-effect={mechanic['effect']}; "
+                               f"trigger={mechanic['trigger']}; outcome={mechanic['outcome']}; visibility=dm" +
+                               (f"; resolution={mechanic['resolution']}; roll={roll_id}" if mechanic["mode"] == "save" else ""))
+        elif kind == "item-identification":
+            save_text, owners, transition_text = apply_identification(transaction_id, mechanic, rolls, save_text, characters)
+            changed |= owners
+        elif kind == "item-identification-reroll":
+            origin = transaction_folder(root, mechanic["origin_transaction"])
+            origin_manifest = prepared_manifest(root, origin)
+            origin_mechanic = dict(origin_manifest["proposal"]["mechanic"])
+            origin_mechanic["_old_roll"] = origin_manifest["proposal"]["rolls"][0]["id"]
+            before_gp, _current_gp, _old_roll = precheck_reroll(root, mechanic["origin_transaction"],
+                                                                mechanic["actor"], mechanic["resolution"])
+            actor = mechanic["actor"]
+            characters[actor] = append_currency(characters[actor], actor, [
+                (transaction_id, "origin-reversal", before_gp - _current_gp),
+                (transaction_id, "reroll-fee", -10),
+                (transaction_id, "reroll-outcome", 0),
+            ], before_gp - 10)
+            save_text, owners, transition_text = apply_identification(
+                transaction_id, mechanic, rolls, save_text, characters,
+                reroll_of=mechanic["origin_transaction"], origin_mechanic=origin_mechanic)
+            changed |= owners | {actor}
+        elif kind == "item-curse-removal":
+            truth = truths.get(mechanic.get("item"))
+            if truth is None:
+                raise ValidationError("Curse removal references unknown item")
+            roll_id = "none" if mechanic["mode"] == "automatic" else rolls[0]["id"]
+            resolution = "none" if mechanic["mode"] == "automatic" else mechanic["resolution"]
+            if mechanic["outcome"] == "success":
+                operation = "end" if truth["removal_scope"] == "actor" else "cleanse"
+                effects.append(expected_effect_event(transaction_id, operation, mechanic["actor"], mechanic["item"],
+                                                      "curse", "rule", "ended" if operation == "end" else "removed",
+                                                      resolution, roll_id))
+                save_text = update_dm_state(save_text, effects=effects)
+                changed |= refresh_curse_statuses(characters, mechanic["item"], truth, effects)
+            changed.add(mechanic["actor"])
+            if mechanic["mode"] == "check":
+                transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; curse-removal={mechanic['outcome']}; "
+                                   f"mode=check; resolution={resolution}; roll={roll_id}; paid-reroll=unavailable")
+            else:
+                transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; curse-removal=success; "
+                                   f"mode=automatic; automatic={mechanic['approach']}")
+        elif kind == "paid-reroll":
+            actor = mechanic["actor"]
+            before_gp, current_gp, old_roll = precheck_reroll(root, mechanic["origin_transaction"], actor,
+                                                              mechanic["resolution"])
+            delta = int(mechanic["new_outcome_gp_effect"])
+            characters[actor] = append_currency(characters[actor], actor, [
+                (transaction_id, "origin-reversal", before_gp - current_gp),
+                (transaction_id, "reroll-fee", -10),
+                (transaction_id, "reroll-outcome", delta),
+            ], before_gp - 10 + delta)
+            changed.add(actor)
+            transition_text = (f"origin-tx={mechanic['origin_transaction']}; resolution={mechanic['resolution']}; "
+                               f"old-roll={old_roll}; roll={rolls[0]['id']}; paid-reroll=used; reroll-cost=10 GP")
+        elif kind == "adventure-close":
+            save_text, rewarded, transition_text = apply_adventure_close(
+                transaction_id, mechanic, save_text, characters, root, close_stage)
+            changed |= rewarded
+        else:
+            raise ValidationError("Renderer does not support this mechanic")
+    elif close_stage is not None:
+        raise ValidationError("workflow-stage-set requires adventure-close")
+
+    if transition_text is None:
+        transition_text = generic_transition(intent["transition"])
+    if record:
+        transition_text = audited_transition(transition_text, record, transaction_id)
+    save_text = set_field(save_text, "Save revision", int(baseline["save_revision"]) + 1, "SAVE.md")
+    save_text = set_field(save_text, "Updated at", rendered_at, "SAVE.md")
+    save_text = set_field(save_text, "Last transition", transition_text, "SAVE.md")
+
+    for actor in changed:
+        if actor not in characters:
+            raise ValidationError("Changed actor is missing")
+        before = character_sections(original_characters[actor], actor)
+        revision = int(field(before["Metadata"], "Character revision", f"characters/{actor}.md")) + 1
+        characters[actor] = set_field(characters[actor], "Character revision", revision, f"characters/{actor}.md")
+        characters[actor] = set_field(characters[actor], "Updated at", rendered_at, f"characters/{actor}.md")
+        new_hash = sha256(characters[actor].encode("utf-8"))
+        pattern = rf"(?m)^- Character: {re.escape(actor)} \| revision: [0-9]+ \| sha256: [0-9a-f]{{64}}$"
+        replacement = f"- Character: {actor} | revision: {revision} | sha256: {new_hash}"
+        save_text, count = re.subn(pattern, replacement, save_text)
+        if count != 1:
+            raise ValidationError("Character roster update failed")
+
+    overlays: dict[str, bytes] = {"SAVE.md": save_text.encode("utf-8")}
+    overlays.update({f"characters/{actor}.md": characters[actor].encode("utf-8") for actor in changed})
+    fast = (stage == "playing" and
+            (mechanic or {}).get("type") not in {"adventure-close", "inventory-change", "item-effect"} and
+            not any(mutation["op"] == "character-death" for mutation in intent["mutations"]))
+    validate(root, turn=fast, overrides=overlays, check_transactions=False)
+
+    targets = ["SAVE.md"] + sorted(relative for relative in overlays if relative != "SAVE.md")
+    proposal: dict[str, object] = {
+        "expected_configuration_revision": intent["expected_configuration_revision"],
+        "expected_save_revision": intent["expected_save_revision"],
+        "targets": targets,
+        "rolls": rolls,
+        "reason": intent["reason"],
+    }
+    if mechanic is not None:
+        proposal["mechanic"] = mechanic
+    if new_items or new_truths:
+        kind = mechanic.get("type") if isinstance(mechanic, dict) else None
+        operation_key = "inventory_operations" if kind == "item-effect" else "operations"
+        operations = mechanic.get(operation_key, []) if kind in {"inventory-change", "item-effect"} else []
+        added = {
+            operation.get("item") for operation in operations
+            if isinstance(operation, dict) and operation.get("op") in {"acquire", "transfer-in"}
+        }
+        if not set(new_items) <= added or not set(new_truths) <= set(new_items):
+            raise ValidationError("New item definitions must belong to this acquisition")
+    check_mechanic(root, folder, proposal, overlays)
+    outputs = {"proposal.json": compact_json(proposal)}
+    outputs.update({f"new/{relative}": data for relative, data in overlays.items()})
+    render_manifest = {
+        "intent_sha256": intent_hash,
+        "rendered_at": rendered_at,
+        "files": {relative: sha256(data) for relative, data in sorted(outputs.items())},
+    }
+    if pending and render_manifest != pending:
+        raise ValidationError("Interrupted render no longer produces identical bytes")
+    # Persist time and expected digests before any output. A retry can reconstruct
+    # the exact candidates, including a partially replaced previous render.
+    if not plan_path.exists():
+        write_durable(plan_path, compact_json(render_manifest), resume=True)
+    old_files = set(prior["files"]) if prior is not None else set()
+    for relative in old_files - set(outputs):
+        output_path(relative).unlink(missing_ok=True)
+    for relative, data in outputs.items():
+        write_durable(output_path(relative), data, resume=True)
+    write_durable(prior_path, compact_json(render_manifest), resume=True)
+    plan_path.unlink()
+    intent_size = len(intent_raw)
+    candidate_size = sum(len(data) for relative, data in overlays.items())
+    return {"status": "rendered", "transaction": transaction_id, "files": render_manifest["files"],
+            "intent_bytes": intent_size, "candidate_bytes": candidate_size,
+            "write_ratio": round(intent_size / candidate_size, 6) if candidate_size else 0.0,
+            "idempotent": False}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("transaction_id")
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    arguments = parser.parse_args()
+    try:
+        result = render(arguments.root.resolve(strict=True), arguments.transaction_id)
+    except (ValidationError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
