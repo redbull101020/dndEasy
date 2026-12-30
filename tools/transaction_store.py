@@ -13,6 +13,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import wraps
+from itertools import batched, islice
 from pathlib import Path
 
 from transaction_checks import (CHECK_TYPES, TX_ID, _baseline, _is_counter, _is_digest,
@@ -25,6 +26,12 @@ JSON_LIMIT = 1024 * 1024
 MANIFEST_LIMIT = 4 * JSON_LIMIT
 ABORT_LIMIT = 64 * 1024
 STATUS_LIMIT = 32
+# Bound both the number of simultaneous file opens and queued work. Small
+# campaigns and non-Windows filesystems keep the streaming, single-thread scan.
+_STATUS_WORKERS = 6 if os.name == "nt" else 1
+_STATUS_BATCH = 384
+_STATUS_CHUNK = 16
+_PARALLEL_THRESHOLD = 96
 WRITER_TIMEOUT = 15.0
 _writer = threading.local()
 SERVICE_NAMES = frozenset({"status", "abort.json", "intent.json", "proposal.json", "manifest.json",
@@ -228,40 +235,57 @@ def operation_status(root: Path, folder: Path) -> str | None:
     return status
 
 
+def _scan_status(folder: Path) -> tuple[Path, str | None]:
+    # Never rely on cached DirEntry attributes. read_bounded checks the final
+    # component separately and verifies the opened file's identity with fstat.
+    info = folder.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE:
+        raise ValidationError(f"Symlink or reparse point is forbidden: {folder.name}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValidationError(f"Expected a transaction directory: {folder.name}")
+    try:
+        raw = read_bounded(folder / "status", STATUS_LIMIT).strip()
+    except FileNotFoundError:
+        return folder, None
+    if raw not in {b"rolled", b"preparing", b"prepared", b"committed", b"aborted"}:
+        raise ValidationError(f"Invalid transaction status: {folder.name}")
+    status = raw.decode("ascii")
+    if status == "aborted":
+        try:
+            record = read_json(folder / "abort.json", ABORT_LIMIT)
+        except FileNotFoundError:
+            raise ValidationError(f"Aborted transaction has no reason: {folder.name}") from None
+        if (set(record) != {"reason", "rolls"} or not isinstance(record["reason"], str) or
+                not record["reason"].strip() or len(record["reason"]) > 1000):
+            raise ValidationError(f"Invalid abort record: {folder.name}")
+        validate_rolls(record["rolls"])
+    return folder, status
+
+
+def _scan_chunk(folders: tuple[Path, ...]) -> list[tuple[Path, str | None]]:
+    return list(map(_scan_status, folders))
+
+
 def iter_transaction_statuses(root: Path) -> Iterator[tuple[Path, str | None]]:
+    """Read fresh statuses at every boundary, overlapping only independent I/O."""
     directory = _checked(root, "transactions", directory=True, missing=False)
     with os.scandir(directory) as entries:
-        for entry in entries:
-            if TX_ID.fullmatch(entry.name) is None:
-                continue
-            # Check the directory once per pass. Do not use cached DirEntry
-            # attributes or follow a junction before inspecting its children.
-            folder = directory / entry.name
-            info = folder.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE:
-                raise ValidationError(f"Symlink or reparse point is forbidden: {entry.name}")
-            if not stat.S_ISDIR(info.st_mode):
-                raise ValidationError(f"Expected a transaction directory: {entry.name}")
-            # Both filenames are fixed. read_bounded checks the final component
-            # with lstat and verifies the opened file's identity with fstat.
-            try:
-                raw = read_bounded(folder / "status", STATUS_LIMIT).strip()
-            except FileNotFoundError:
-                yield folder, None
-                continue
-            if raw not in {b"rolled", b"preparing", b"prepared", b"committed", b"aborted"}:
-                raise ValidationError(f"Invalid transaction status: {entry.name}")
-            status = raw.decode("ascii")
-            if status == "aborted":
-                try:
-                    record = read_json(folder / "abort.json", ABORT_LIMIT)
-                except FileNotFoundError:
-                    raise ValidationError(f"Aborted transaction has no reason: {entry.name}") from None
-                if (set(record) != {"reason", "rolls"} or not isinstance(record["reason"], str) or
-                        not record["reason"].strip() or len(record["reason"]) > 1000):
-                    raise ValidationError(f"Invalid abort record: {entry.name}")
-                validate_rolls(record["rolls"])
-            yield folder, status
+        folders = (directory / entry.name for entry in entries if TX_ID.fullmatch(entry.name))
+        if _STATUS_WORKERS == 1:
+            yield from map(_scan_status, folders)
+            return
+        batch = list(islice(folders, _STATUS_BATCH))
+        if len(batch) < _PARALLEL_THRESHOLD:
+            yield from map(_scan_status, batch)
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=_STATUS_WORKERS) as pool:
+            while batch:
+                # Amortize scheduling across small groups of adjacent reads.
+                # map preserves directory order and propagates reader failures.
+                for results in pool.map(_scan_chunk, batched(batch, _STATUS_CHUNK)):
+                    yield from results
+                batch = list(islice(folders, _STATUS_BATCH))
 
 
 def unfinished_transaction(root: Path, current: Path | None = None) -> str | None:

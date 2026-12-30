@@ -1,0 +1,398 @@
+[
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 0,
+    "expected_save_revision": 0,
+    "transition": {
+      "kind": "campaign-initialize"
+    },
+    "mutations": [
+      {
+        "op": "campaign-initialize",
+        "approved": false,
+        "fields": {
+          "Rules edition": "dnd-5e-2024",
+          "Baseline reference": "Правила 2024",
+          "Baseline reference access": "model-knowledge-only (degraded)",
+          "Target party size": "2",
+          "Starting level": "1",
+          "Ability score method": "standard array",
+          "HP method": "fixed",
+          "Allowed character sources": "baseline",
+          "Lines": "Без натурализма",
+          "Veils": "none",
+          "Ask-before topics": "none",
+          "Stop/pause signal": "Стоп"
+        }
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 1,
+    "expected_save_revision": 1,
+    "transition": {
+      "kind": "lore-approve"
+    },
+    "mutations": [
+      {
+        "op": "lore-approve",
+        "approved": false,
+        "introduction": "Гавань окутана туманом.",
+        "constants": "На море вечная осень.",
+        "history": "Гильдия следит за портом.",
+        "locations": "Старый мост",
+        "spoilers": "ТайнаТумана"
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 1,
+    "expected_save_revision": 2,
+    "transition": {
+      "kind": "characters-approve"
+    },
+    "mutations": [
+      {
+        "op": "characters-approve",
+        "approved": false,
+        "heroes": [
+          {
+            "actor": "pc-01",
+            "fields": {
+              "Name": "Астра",
+              "Controller": "Игрок",
+              "Ancestry/species": "Человек",
+              "Background": "Солдат",
+              "Class and level": "Воин 1",
+              "Public goal": "Найти пропавшую экспедицию.",
+              "Secret goal": "none",
+              "Secret goal visibility": "none",
+              "Base Strength": "16",
+              "Base Dexterity": "14",
+              "Base Constitution": "10",
+              "Base Intelligence": "12",
+              "Base Wisdom": "13",
+              "Base Charisma": "8",
+              "Base AC": "12",
+              "Base initiative modifier": "+2",
+              "Base speed": "30",
+              "Rules max HP": "10",
+              "Proficiency bonus": "2",
+              "Passive Perception": "11",
+              "Hit Dice (current / max)": "1 / 1d10",
+              "Opening GP": "20"
+            }
+          },
+          {
+            "actor": "pc-02",
+            "fields": {
+              "Name": "Борис",
+              "Controller": "Игрок",
+              "Ancestry/species": "Человек",
+              "Background": "Солдат",
+              "Class and level": "Воин 1",
+              "Public goal": "Найти пропавшую экспедицию.",
+              "Secret goal": "none",
+              "Secret goal visibility": "none",
+              "Base Strength": "16",
+              "Base Dexterity": "14",
+              "Base Constitution": "10",
+              "Base Intelligence": "12",
+              "Base Wisdom": "13",
+              "Base Charisma": "8",
+              "Base AC": "12",
+              "Base initiative modifier": "+2",
+              "Base speed": "30",
+              "Rules max HP": "10",
+              "Proficiency bonus": "2",
+              "Passive Perception": "11",
+              "Hit Dice (current / max)": "1 / 1d10",
+              "Opening GP": "20"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 1,
+    "expected_save_revision": 3,
+    "transition": {
+      "kind": "story-approve"
+    },
+    "mutations": [
+      {
+        "op": "story-approve",
+        "approved": false,
+        "introduction": "Исчезла экспедиция.",
+        "goal": "Найти капитана.",
+        "target_level": 6,
+        "beats": [
+          "Пристань",
+          "Мост",
+          "След",
+          "Река",
+          "Шторм"
+        ],
+        "endings": "Капитан возвращается или остаётся в море.",
+        "spoilers": "ТайнаТумана"
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 1,
+    "expected_save_revision": 4,
+    "transition": {
+      "kind": "adventure-approve"
+    },
+    "mutations": [
+      {
+        "op": "adventure-approve",
+        "approved": false,
+        "introduction": "В гавань вернулась пустая шлюпка.",
+        "objective": "Найти след.",
+        "pressure": "Шторм",
+        "difficulty": "Угрозы по силам группе.",
+        "success": "След найден.",
+        "failure": "След потерян.",
+        "abandon": "Группа уходит.",
+        "scenario": "ТайнаТумана",
+        "participants": [
+          {
+            "actor": "pc-01",
+            "success": {
+              "description": "10 золотых",
+              "gp": 10,
+              "xp": 0
+            },
+            "failure": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            },
+            "abandon": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            }
+          },
+          {
+            "actor": "pc-02",
+            "success": {
+              "description": "10 золотых",
+              "gp": 10,
+              "xp": 0
+            },
+            "failure": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            },
+            "abandon": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 1,
+    "expected_save_revision": 5,
+    "transition": {
+      "kind": "settings-finalize"
+    },
+    "mutations": [
+      {
+        "op": "settings-finalize",
+        "approved": false,
+        "fields": {
+          "Campaign title": "Гавань",
+          "Campaign language": "Русский",
+          "Allowed additional sources": "none",
+          "Disallowed or replaced sources": "none",
+          "Setting": "none",
+          "Starting premise": "none",
+          "Tone": "none",
+          "Difficulty": "Средняя",
+          "Character death policy": "По правилам",
+          "Plot armor": "none",
+          "Leveling method": "none",
+          "Narration detail": "none",
+          "Combat presentation": "none",
+          "Positioning model": "none",
+          "Exploration/social/combat emphasis": "none",
+          "Hint policy": "none",
+          "Moral tone": "none",
+          "Humor": "none",
+          "NPC dialogue": "none",
+          "Other narration preferences": "none",
+          "Control mode": "По согласию",
+          "Absent controller policy": "Ждать",
+          "Inter-character secret policy": "none",
+          "Starting equipment or gold": "none",
+          "Feats": "none",
+          "Multiclassing": "none",
+          "Homebrew player options": "none",
+          "Encumbrance": "none",
+          "Mundane ammunition": "none",
+          "Rations and water": "none",
+          "Material components": "none",
+          "Travel time": "none",
+          "Downtime": "none",
+          "Resting rules": "none",
+          "Other variants": "none",
+          "Roll authority": "Ведущий",
+          "PC roll visibility": "none",
+          "DM roll visibility": "none",
+          "Hidden-check policy": "none",
+          "Random-source fallback": "none",
+          "Pacing": "none",
+          "Tactical strictness": "none",
+          "Rules explanation detail": "none",
+          "Out-of-character feedback style": "none",
+          "Other preferences": "none"
+        },
+        "scene": {
+          "location": "Гавань",
+          "situation": "Над водой туман."
+        },
+        "house_rules": "none",
+        "rulings": "none"
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 2,
+    "expected_save_revision": 9,
+    "transition": {
+      "kind": "character-replace"
+    },
+    "mutations": [
+      {
+        "op": "character-replace",
+        "approved": false,
+        "retire": "pc-01",
+        "hero": {
+          "actor": "pc-03",
+          "fields": {
+            "Name": "Вера",
+            "Controller": "Игрок",
+            "Ancestry/species": "Человек",
+            "Background": "Солдат",
+            "Class and level": "Воин 1",
+            "Public goal": "Найти пропавшую экспедицию.",
+            "Secret goal": "none",
+            "Secret goal visibility": "none",
+            "Base Strength": "16",
+            "Base Dexterity": "14",
+            "Base Constitution": "10",
+            "Base Intelligence": "12",
+            "Base Wisdom": "13",
+            "Base Charisma": "8",
+            "Base AC": "12",
+            "Base initiative modifier": "+2",
+            "Base speed": "30",
+            "Rules max HP": "10",
+            "Proficiency bonus": "2",
+            "Passive Perception": "11",
+            "Hit Dice (current / max)": "1 / 1d10",
+            "Opening GP": "20"
+          }
+        }
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 2,
+    "expected_save_revision": 10,
+    "transition": {
+      "kind": "adventure-approve"
+    },
+    "mutations": [
+      {
+        "op": "adventure-approve",
+        "approved": false,
+        "introduction": "В гавань вернулась пустая шлюпка.",
+        "objective": "Найти след.",
+        "pressure": "Шторм",
+        "difficulty": "Угрозы по силам группе.",
+        "success": "След найден.",
+        "failure": "След потерян.",
+        "abandon": "Группа уходит.",
+        "scenario": "ТайнаТумана",
+        "participants": [
+          {
+            "actor": "pc-02",
+            "success": {
+              "description": "10 золотых",
+              "gp": 10,
+              "xp": 0
+            },
+            "failure": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            },
+            "abandon": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            }
+          },
+          {
+            "actor": "pc-03",
+            "success": {
+              "description": "10 золотых",
+              "gp": 10,
+              "xp": 0
+            },
+            "failure": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            },
+            "abandon": {
+              "description": "none",
+              "gp": 0,
+              "xp": 0
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "schema_version": 1,
+    "reason": "Согласование мастерской",
+    "expected_configuration_revision": 2,
+    "expected_save_revision": 11,
+    "transition": {
+      "kind": "adventure-activate"
+    },
+    "mutations": [
+      {
+        "op": "adventure-activate",
+        "approved": false,
+        "adventure_id": "0002"
+      }
+    ]
+  }
+]

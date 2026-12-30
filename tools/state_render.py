@@ -19,8 +19,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from protocol import validate_intent
-from runtime_model import STATUS_ACTIONS, pause_action, section_ranges
+from protocol import WORKSHOPS, validate_intent
+from runtime_model import CAMPAIGN_ID, STATUS_ACTIONS, allowed_target, pause_action, section_ranges
 from transaction_rules import (
     check_mechanic,
     expected_effect_event,
@@ -827,7 +827,9 @@ def render_record(root: Path, folder: Path, name: str) -> dict | None:
     if not path.exists():
         return None
     record = read_json(path, 64 * 1024)
-    if (set(record) != {"transaction", "intent_sha256", "rendered_at", "files"} or
+    if (set(record) - {"campaign_id"} != {"transaction", "intent_sha256", "rendered_at", "files"} or
+            ("campaign_id" in record and (not isinstance(record["campaign_id"], str) or
+                                          not CAMPAIGN_ID.fullmatch(record["campaign_id"]))) or
             record["transaction"] != folder.name or not isinstance(record["rendered_at"], str) or
             not isinstance(record["intent_sha256"], str) or
             not re.fullmatch(r"[0-9a-f]{64}", record["intent_sha256"])):
@@ -838,9 +840,7 @@ def render_record(root: Path, folder: Path, name: str) -> dict | None:
     if not isinstance(files, dict) or not mandatory <= files.keys() or len(files) > 25:
         raise ValidationError("Invalid render manifest files")
     for relative, expected in files.items():
-        if relative not in mandatory and not (
-                relative.startswith("new/characters/") and relative.endswith(".md") and
-                CHARACTER_ID.fullmatch(relative[15:-3])):
+        if relative not in mandatory and not (relative.startswith("new/") and allowed_target(relative[4:])):
             raise ValidationError(f"Invalid render output path: {relative}")
         if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise ValidationError(f"Invalid render output hash: {relative}")
@@ -885,7 +885,7 @@ def render_history(root: Path, folder: Path, intent_hash: str) -> tuple[dict | N
         if sha256(raw) == prior["files"]["proposal.json"]:
             targets = load_json(raw, "proposal.json").get("targets")
             expected = ["SAVE.md"] + sorted(name[4:] for name in prior["files"]
-                                             if name.startswith("new/characters/"))
+                                             if name.startswith("new/") and name != "new/SAVE.md")
             if targets != expected:
                 raise ValidationError("Prior render outputs do not match the transaction proposal")
         elif not plan or any(tx_path(root, folder, name).exists()
@@ -1141,6 +1141,12 @@ def render(root: Path, transaction_id: str, *, expected_intent_sha256: str | Non
         raise ValidationError("FAIL: stale context")
     record = recorded_rolls(root, folder)
     pause_action(intent, baseline["campaign_status"], stage, bool(record))
+    action = None
+    if any(m["op"] in WORKSHOPS for m in intent["mutations"]):
+        from workshop_render import build, workshop
+        action = workshop(intent)
+        if record:
+            raise ValidationError("Workshop approvals cannot consume dice")
     if record and (record["configuration_revision"] != intent["expected_configuration_revision"] or
                    record["save_revision"] != intent["expected_save_revision"]):
         raise ValidationError("Durable rolls were recorded against another context")
@@ -1148,7 +1154,15 @@ def render(root: Path, transaction_id: str, *, expected_intent_sha256: str | Non
         return {"status": "rendered", "transaction": transaction_id, "files": prior["files"],
                 "idempotent": True}
     rendered_at = pending["rendered_at"] if pending else datetime.now(timezone.utc).isoformat(timespec="seconds")
-    overlays, proposal = build_candidate(root, folder, intent, baseline_save.decode("utf-8"), stage, record, rendered_at)
+    if action:
+        overlays = build(root, baseline, intent, action, rendered_at, campaign_id=(pending or {}).get("campaign_id"))
+        validate(root, overrides=overlays, check_transactions=False)
+        proposal = {"expected_configuration_revision": intent["expected_configuration_revision"],
+                    "expected_save_revision": intent["expected_save_revision"],
+                    "targets": ["SAVE.md"] + sorted(overlays.keys() - {"SAVE.md"}),
+                    "rolls": [], "reason": intent["reason"]}
+    else:
+        overlays, proposal = build_candidate(root, folder, intent, baseline_save.decode("utf-8"), stage, record, rendered_at)
     outputs = {"proposal.json": compact_json(proposal)}
     outputs.update({f"new/{relative}": data for relative, data in overlays.items()})
     render_manifest = {
@@ -1157,6 +1171,9 @@ def render(root: Path, transaction_id: str, *, expected_intent_sha256: str | Non
         "rendered_at": rendered_at,
         "files": {relative: sha256(data) for relative, data in sorted(outputs.items())},
     }
+    if action and action["op"] == "campaign-initialize":
+        # Reuse the generated ID when resuming an interrupted render.
+        render_manifest["campaign_id"] = field(overlays["SAVE.md"].decode(), "Campaign ID", "SAVE.md")
     persist_render(root, folder, outputs, render_manifest, prior, pending)
     intent_size = len(intent_raw)
     candidate_size = sum(len(data) for relative, data in overlays.items())
@@ -1168,11 +1185,19 @@ def render(root: Path, transaction_id: str, *, expected_intent_sha256: str | Non
 
 def main() -> int:
     parser = Parser(description=__doc__)
-    parser.add_argument("transaction_id")
+    parser.add_argument("transaction_id", nargs="?")
+    parser.add_argument("--preview", action="store_true", help="Check a workshop request from stdin without writing")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     arguments = parser.parse_args()
     try:
-        result = render(arguments.root.resolve(strict=True), arguments.transaction_id)
+        if arguments.preview == (arguments.transaction_id is not None):
+            parser.error("Choose a transaction ID or --preview")
+        root = arguments.root.resolve(strict=True)
+        if arguments.preview:
+            from workshop_render import preview, read_request
+            result = preview(root, read_request(sys.stdin.buffer))
+        else:
+            result = render(root, arguments.transaction_id)
     except (ValidationError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
             OverflowError, RecursionError) as error:
         return failure(error, tx=arguments.transaction_id, operation="render")

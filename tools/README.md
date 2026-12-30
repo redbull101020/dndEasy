@@ -1,4 +1,36 @@
-# Инструменты V4.3 Alpha 1
+# Инструменты V4.3 Alpha 2
+
+## Мастерские
+
+Получите `turn_context bootstrap`. Подготовьте один JSON по [схеме](../schemas/runtime-v1.schema.json) с текущими ревизиями, одной операцией и `transition.kind`, равным её `op`. Ниже показан черновик активации после утверждения второго приключения. Числа приведены для примера.
+
+```json
+{
+  "schema_version": 1,
+  "reason": "Начать второе приключение",
+  "expected_configuration_revision": 2,
+  "expected_save_revision": 11,
+  "transition": {"kind": "adventure-activate"},
+  "mutations": [{"op": "adventure-activate", "approved": false, "adventure_id": "0002"}]
+}
+```
+
+Передайте объект на стандартный ввод `python -I -B -S -X utf8 trusted.py state_render --preview` в UTF-8 без BOM, максимум 1 МиБ. Команда проверяет будущие документы и доступность следующего контекста в памяти. Она возвращает перечень файлов, стадию, номера приключений и ревизии. Покажите игроку доступное ему содержание черновика. До согласия ничего не сохраняйте в кампании.
+
+После явного утверждения замените только `approved` на `true` и передайте объект так же в `python -I -B -S -X utf8 trusted.py state_commit submit-workshop 00000012` с новым восьмизначным номером. Команда повторно проверит данные под блокировкой и запишет весь пакет. Не вызывайте `begin`. После обрыва повторите тот же запрос с тем же номером. Повтор завершённой операции возвращает исходную квитанцию. Изменение содержания требует нового согласования. При устаревшей ревизии начните с `bootstrap`.
+
+| Операция | Что передать |
+|---|---|
+| `campaign-initialize` | В `fields` укажите начальные настройки из руководства координатора. Для локального источника укажите `local: references/…`. Программа вычислит SHA-256 и создаст ID кампании. |
+| `lore-approve` | `introduction`, `constants`, `history`, `locations`, `spoilers`. |
+| `characters-approve` | Один или несколько `heroes` с `actor`, `fields` и при необходимости `sections`. Укажите исходные характеристики по шаблону, `Rules max HP` и `Opening GP`. Программа вычислит бонус и полные HP, применит экипировку и обновит состав. |
+| `story-approve` | `introduction`, `goal`, `target_level`, 5–10 строк `beats`, `endings`, `spoilers`. После согласования каркаса `await-story` направляет к созданию приключения. |
+| `adventure-approve` | `introduction`, `objective`, `pressure`, `difficulty`, `success`, `failure`, `abandon`, `scenario` и `participants`. Для каждого `actor` задайте все три исхода с `description`, `gp`, `xp` и при необходимости `items` и `markers`. Карточки `reward_items` без количества и скрытые `reward_truths` описывают будущую награду. Выдача происходит при закрытии. |
+| `settings-finalize` | В `fields` только оставшиеся поля со значением `not-set`, отдельно `house_rules`, `rulings` и `scene` с `location` и `situation`. Активирует `0001`. |
+| `character-replace` | Между приключениями до утверждения следующего укажите прежний ID в `retire` и нового `hero`. Старый лист и награды сохраняются. |
+| `adventure-activate` | После очередного `adventure-approve` передайте утверждённый `adventure_id`. Необязательная `scene` задаёт новое место и ситуацию. Без неё сохраняется текущая сцена. |
+
+Значения `fields` и `sections` всегда строки. Для `scene` также доступны `visible_entities`, `immediate_dangers` и `recent_context`. Пакет мастерской не совмещается с игровым ходом и бросками. Согласие подтверждает ведущий, общая папка не удостоверяет личность игрока.
 
 ## Параллельные запросы и повторы
 

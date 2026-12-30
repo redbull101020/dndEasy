@@ -1,4 +1,4 @@
-"""Verify a V4.3 Alpha 1 distribution before loading any project module.
+"""Verify a V4.3 Alpha 2 distribution before loading any project module.
 
 Start this independently checked file with python -I -B -S -X utf8.
 The release digest or this launcher's digest must come from a trusted channel.
@@ -6,7 +6,6 @@ The release digest or this launcher's digest must come from a trusted channel.
 from __future__ import annotations
 
 import hashlib
-import importlib.abc
 import importlib.util
 import json
 import os
@@ -15,7 +14,7 @@ import re
 import stat
 import sys
 
-PIN = "2bb9225db781c93f9182656f7b5af778ab89510df599df6d0c9ce10d2fa7c955"
+PIN = "eb0683a4fd44d14e6ce11696307e92b03156fee1f1dbbe38d69cf43584bb1e83"
 COMMANDS = {"validate_runtime", "turn_context", "state_commit", "state_render", "dice", "build_release", "snapshot"}
 MAX_BYTES = 2 * 1024 * 1024
 
@@ -32,9 +31,13 @@ def read_file(root: Path, name: str) -> bytes:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BYTES:
         raise ValueError("Invalid distribution file: " + name)
     with path.open("rb") as stream:
-        data = stream.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise ValueError("Oversized file: " + name)
+        current = os.fstat(stream.fileno())
+        if (not os.path.samestat(info, current) or current.st_nlink != 1 or
+                current.st_size != info.st_size):
+            raise ValueError("Distribution file changed: " + name)
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError("Distribution file changed: " + name)
     return data
 
 
@@ -56,7 +59,7 @@ def verify_sources(root: Path) -> dict[str, bytes]:
     return modules
 
 
-class VerifiedModules(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+class VerifiedModules:
     """Compile the verified bytes directly. Never load .pyc from the campaign."""
     def __init__(self, root: Path, sources: dict[str, bytes]):
         self.root, self.sources = root, sources
@@ -64,6 +67,11 @@ class VerifiedModules(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, fullname, path=None, target=None):
         if fullname in self.sources:
             return importlib.util.spec_from_loader(fullname, self)
+        return None
+
+    def create_module(self, spec):
+        # Use the default module type. Implement the loader protocol directly
+        # to avoid importing resource and archive helpers on every CLI call.
         return None
 
     def exec_module(self, module):

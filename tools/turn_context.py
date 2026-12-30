@@ -624,6 +624,8 @@ def session_data(root: Path, validation: dict, sources: dict[str, str], campaign
         })
         if stage != "await-lore":
             public["party"] = summaries_for(root, [entry["id"] for entry in roster(save)], sources)
+        if stage == "await-story" and field(metadata, "Story sha256", "SAVE.md") != "none":
+            public["next_action"] = "adventure-workshop"
         if stage == "await-final-settings":
             private["adventure_candidate"] = validation["adventure_candidate"]
         return data

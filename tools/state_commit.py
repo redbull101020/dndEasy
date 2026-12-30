@@ -75,9 +75,18 @@ def _persist_roll(root: Path, folder: Path, record: dict, *, draw: Callable[[], 
     if receipt.exists():
         raise ValidationError("Roll receipt already exists; retry the same Roll ID")
     pending = tx_path(root, folder, receipt.name + ".tmp-v4")
-    # Direct roll_once callers may supply a checked, not-yet-created folder.
-    folder.mkdir(exist_ok=True)
-    with pending.open("xb") as stream:
+    # A fresh check can arrive without a separate begin. Clean up only the
+    # directory we created, and only if reservation left no recovery evidence.
+    created = not folder.exists()
+    if created:
+        folder.mkdir()
+    try:
+        stream = pending.open("xb")
+    except OSError:
+        if created and not any(folder.iterdir()):
+            folder.rmdir()
+        raise
+    with stream:
         if draw is not None:
             os.fsync(stream.fileno())
             record["rolls"].append(draw())
@@ -127,7 +136,8 @@ def _check_roll_recovery(root: Path, folder: Path, record: dict) -> None:
 @serialized_writer
 def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str, dc: int,
               reroll_origin: str | None, actor: str | None, resolution: str | None,
-              visibility: str = "public", check_type: str | None = None) -> dict:
+              visibility: str = "public", check_type: str | None = None, *,
+              check_replay_writer: bool = False) -> dict:
     if re.fullmatch(r"roll-[1-9][0-9]{0,62}", roll_id) is None or type(dc) is not int or not 0 <= dc <= 100000:
         raise ValidationError("Invalid roll ID/DC")
     parsed = parse_expression(expression)
@@ -155,9 +165,13 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
                 (check_type is not None and check_type != check["type"])):
             raise ValidationError("Roll ID was already used with other parameters or another roll is pending")
 
+    resumed = False
+
     def retry(pending: dict) -> None:
+        nonlocal resumed
         check_request(pending["rolls"][-1], pending["checks"][-1])
         _check_roll_recovery(root, folder, pending)
+        resumed = True  # recovery has already checked for competing packages
 
     record = recorded_rolls(root, folder, resume=retry)
     if any(tx_path(root, folder, name).exists() for name in ("rolls.json.tmp-v4", "status.tmp-v4")):
@@ -167,6 +181,8 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
             _check_roll_baseline(root, record)
         for previous, check in zip(record["rolls"], record["checks"]):
             if previous["id"] == roll_id:
+                if check_replay_writer and not resumed:
+                    _require_single_writer(root, folder)
                 check_request(previous, check)
                 return previous
     if status not in {None, "rolled"}:
@@ -311,7 +327,9 @@ def request_digest(root: Path, folder: Path, targets: list[str]) -> str | None:
     rendered = read_json(record, 64 * 1024)
     actual = digest(read_bounded(intent, JSON_LIMIT))
     if (rendered.get("transaction") != folder.name or
-            set(rendered) != {"transaction", "intent_sha256", "rendered_at", "files"} or
+            set(rendered) - {"campaign_id"} != {"transaction", "intent_sha256", "rendered_at", "files"} or
+            ("campaign_id" in rendered and ("CAMPAIGN.md" not in targets or
+             rendered["campaign_id"] != value(read_bounded(tx_path(root, folder, "new/SAVE.md")), "Campaign ID"))) or
             not isinstance(rendered["rendered_at"], str) or rendered["intent_sha256"] != actual):
         raise ValidationError("Transaction intent changed after render")
     names = ["proposal.json"] + [f"new/{target}" for target in targets]
@@ -585,23 +603,14 @@ def resolve_check(root: Path, identifier: str, roll_id: str, expression: str, mo
     """Open a transaction and persist its first model-facing check in one call."""
     if re.fullmatch(r"[0-9]{8}", identifier) is None:
         raise ValidationError("Transaction ID must contain exactly eight digits")
-    candidate = transaction_folder(root, identifier, missing=True)
-    existed = candidate.exists()
-    if not existed:
+    folder = transaction_folder(root, identifier, missing=True)
+    if not folder.exists():
         _require_roll_allowed(value(read_existing(root, "SAVE.md"), "Campaign status"))
-    # roll_once performs the revision-appropriate validation, so avoid doing a
-    # second full validation here merely to create the transaction directory.
-    begin(root, identifier, validate_state=False)
-    folder = transaction_folder(root, identifier)
-    try:
-        return roll_once(root, folder, roll_id, expression, mode, dc, reroll_origin, actor,
-                         resolution, visibility, check_type)
-    except Exception:
-        # A rejected check must not leave a newly-created empty transaction that
-        # blocks the next turn. Never remove non-empty recovery evidence.
-        if not existed and folder.is_dir() and not any(folder.iterdir()):
-            folder.rmdir()
-        raise
+    # Check history once under the same lock, including on a replay. The
+    # low-level roll command still permits reading an existing receipt.
+    # _persist_roll creates the folder and reserves its receipt before drawing.
+    return roll_once(root, folder, roll_id, expression, mode, dc, reroll_origin, actor,
+                     resolution, visibility, check_type, check_replay_writer=True)
 
 
 def commit_intent(root: Path, identifier: str, *, expected_intent_sha256: str | None = None) -> dict:
@@ -644,7 +653,7 @@ def _commit_bound_intent(root: Path, identifier: str, original: str) -> dict:
 def main() -> int:
     parser = Parser(description=__doc__)
     parser.add_argument("operation", choices=(
-        "begin", "resolve-check", "commit-intent", "roll", "prepare", "apply", "recover", "abort",
+        "begin", "resolve-check", "commit-intent", "submit-workshop", "roll", "prepare", "apply", "recover", "abort",
     ))
     parser.add_argument("transaction_id")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
@@ -665,11 +674,14 @@ def main() -> int:
         root = arguments.root.resolve(strict=True)
         if arguments.intent_sha256 is not None and arguments.operation != "commit-intent":
             raise ValidationError("--intent-sha256 requires commit-intent")
-        if arguments.operation == "begin":
+        if arguments.operation == "submit-workshop":
+            from workshop_render import read_request, submit
+            result = submit(root, arguments.transaction_id, read_request(sys.stdin.buffer))
+        elif arguments.operation == "begin":
             result = begin(root, arguments.transaction_id)
         elif arguments.operation != "resolve-check":
             folder = transaction_folder(root, arguments.transaction_id)
-        if arguments.operation == "begin":
+        if arguments.operation in {"begin", "submit-workshop"}:
             pass
         elif arguments.operation in {"roll", "resolve-check"}:
             if arguments.roll_id is None or arguments.expression is None or arguments.dc is None:

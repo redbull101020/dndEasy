@@ -58,6 +58,28 @@ def variants(key: str, cases: dict[str, Schema]) -> Schema:
     return {"oneOf": [obj({key: {"const": name}, **fields}) for name, fields in cases.items()]}
 
 
+FIELD_MAP = {"type": "object", "additionalProperties": TEXT, "maxProperties": 100}
+ACTOR = {**TEXT, "pattern": "^pc-[a-z0-9](?:[a-z0-9-]{0,27}[a-z0-9])?$"}
+HERO = obj({"actor": ACTOR, "fields": FIELD_MAP, "sections": FIELD_MAP}, ("sections",))
+SCENE = obj(strings("location situation visible_entities immediate_dangers recent_context"),
+            ("visible_entities", "immediate_dangers", "recent_context"))
+GRANT = obj({"description": TEXT, "gp": INT, "xp": INT,
+             "items": {"type": "object", "additionalProperties": INT}, "markers": array(TEXT)},
+            ("items", "markers"))
+PARTICIPANT = obj({"actor": ACTOR, "success": GRANT, "failure": GRANT, "abandon": GRANT})
+WORKSHOPS = {
+    "campaign-initialize": {"fields": FIELD_MAP},
+    "lore-approve": strings("introduction constants history locations spoilers"),
+    "characters-approve": {"heroes": array(HERO, 12)},
+    "story-approve": {**strings("introduction goal endings spoilers"), "beats": array(TEXT, 10),
+                      "target_level": INT},
+    "adventure-approve": {**strings("introduction objective pressure difficulty success failure abandon scenario"),
+                          "participants": array(PARTICIPANT, 12),
+                          "reward_items": array(ref("item")), "reward_truths": array(ref("truth"))},
+    "settings-finalize": {"fields": FIELD_MAP, "scene": SCENE, "house_rules": TEXT, "rulings": TEXT},
+    "character-replace": {"retire": ACTOR, "hero": HERO},
+    "adventure-activate": {"adventure_id": {**TEXT, "pattern": "^[0-9]{4}$"}, "scene": SCENE},
+}
 MUTATION = variants("op", {
     "hp-delta": {"actor": TEXT, "value": INT},
     "temporary-hp-set": {"actor": TEXT, "value": INT},
@@ -75,6 +97,10 @@ MUTATION = variants("op", {
     "campaign-pause": {},
     "campaign-resume": {},
 })
+for operation, attributes in WORKSHOPS.items():
+    optional = {"adventure-approve": ("reward_items", "reward_truths"),
+                "adventure-activate": ("scene",)}.get(operation, ())
+    MUTATION["oneOf"].append(obj({"op": {"const": operation}, "approved": BOOL, **attributes}, optional))
 OPERATION = obj({"actor": TEXT, "item": TEXT, "quantity_change": INT, "peer": NTEXT,
                  "op": choices("acquire", "discard", "use", "equip", "unequip", "transfer-in", "transfer-out")})
 MECHANIC = variants("type", {

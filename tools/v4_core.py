@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-from transaction_store import iter_transaction_statuses
+from transaction_store import iter_transaction_statuses, read_bounded
 from runtime_model import (ADVENTURE_ID, CAMPAIGN_ID, CHARACTER_ID, DIGEST, FORMAT_VERSION,
                            MAX_TEXT_BYTES, RECENT_CONTEXT_MAX_CHARS, REPARSE, STAGES,
                            ValidationError, _sections, allowed_target, canonical_number, field, require, section_bodies, timestamp)
@@ -21,30 +21,32 @@ from runtime_model import (ADVENTURE_ID, CAMPAIGN_ID, CHARACTER_ID, DIGEST, FORM
 BASE_FILES = ("CAMPAIGN.md", "SAVE.md", "AGENTS.md", "PROJECT_INSTRUCTIONS.md")
 BASE_DIRS = ("characters", "adventures", "transactions", "workshops", "references", "journal", "backups", "tools")
 REVIEWED_OPERATIONAL_SHA256 = {
-    "SETUP_GUIDE.md": "fdda2e76e0285dd5991742509cfbfac9d76b745a8c6fb171229d5b3e42bc3cff",
+    "tools/workshop_character.py": "f55a8eed6bec3328813e6c96d36bf5cbe5eb6ec773aa32def01ce34fdc990446",
+    "tools/workshop_render.py": "e3158f9bac6633b42b1d31078dd75e3210231358ca7c874baadd78536d984262",
+    "SETUP_GUIDE.md": "0248d13ae5671751f3353f4402ab28d95c6926e6c8efc6fbb48ab8e41698e87a",
     "tools/cli_errors.py": "ed3a564d9c7d7135a3b33024f7f0e882a4f80810892566561b75b1b37da2c1d5",
     "tools/runtime_model.py": "9c6011e1c18d04d7d29bce00468c7353594ce8d084fe19f2d30a996421da2793",
-    "tools/protocol.py": "b2df1c43f83bfd5e992343117793abedf09c6fa808e7325c1e74da36c5d53b5c",
+    "tools/protocol.py": "96f4a8803beefbf7a3e06cab5c3d87cb166d1ecada18de160a878b6cf4d87d07",
     "tools/snapshot.py": "25bf008d727a3d66fe35d1399fce4e61ca361792e9bc021ef1865b73121e7701",
-    "tools/transaction_store.py": "414551320f0a19fb38df972179bebc43375151dfde48d4c6cf936c04311b4c1c",
+    "tools/transaction_store.py": "c8eed5a88db80661863db6eafa21bc173b624caa9cf32fc97c837375422cdcb0",
     "tools/transaction_rules.py": "431b85e5a3a5043b53210061752d1159faa2d00ee2941fadb246ec779b84bf26",
     "tools/transaction_checks.py": "2e8d2af61e4c5ed5430b38a6c015fbc39e7a142a0fb65ffc21ae077e74d28a52",
-    "AGENTS.md": "a73aa1bf79d28ecb5618692373c49d4b0acfc6bea4fcc615e95c81102b1c608c",
-    "PROJECT_INSTRUCTIONS.md": "af23f169edfcf677dcb0b33ac74f75a94262aa1682380fee043c7ddb06696d33",
-    "workshops/COORDINATOR_GUIDE.md": "9c4e7b1210395563af5a33c6f96a4b4ef4794f974b8e77e569c7d4169db4cc3c",
-    "workshops/LORE_GUIDE.md": "e70002f828c97d170406bd29e537823307fedc39c4dcc4781b57d295df270bfd",
-    "workshops/CHARACTER_GUIDE.md": "a95d24daf514096fffa87f698c630bce82c65cfbf323cd953415a845034f61fb",
-    "workshops/NARRATIVE_GUIDE.md": "ee3e62b04746faaef649155b2e6514d224c3d4f64f47779fbd56bc00c1f1b28d",
+    "AGENTS.md": "4bfa4aba508f188972fed5085d5bf52fcbb71a2287acf0a5e1263dc3e3fe76f9",
+    "PROJECT_INSTRUCTIONS.md": "88162f1a079298863aae909613b2c5033417ffd65dbc340c6e07948185600329",
+    "workshops/COORDINATOR_GUIDE.md": "adc4d949d5b98d9cea066658d53dab73a1da64d5ff473ecaf0e08b5cd64fd3da",
+    "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
+    "workshops/CHARACTER_GUIDE.md": "dd2f70b15bd45b23887d18e49500d324caf897dd632d5d11e9ca32a4ef29c7dc",
+    "workshops/NARRATIVE_GUIDE.md": "86e18cbb32629e5dd7e4ec1da446ef6fd711864c03594006eec4387d91c65adc",
     "workshops/LORE_TEMPLATE.md": "fbac9df3cb1394b3a9a3ee2ab554c3cb25034e87d43469340575616a6019e8a4",
     "workshops/CHARACTER_TEMPLATE.md": "005b2eef436718d5e8ea0acdfcafef26ae5d9741f149a26351b75f4c2d5899c6",
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "692e4f3570b86c0613ead6a597eb04a2222647386a5d00f2c68670f06d31930b",
-    "tools/state_render.py": "e9bf3b4e1fc4e4326f5d3936c5f104312668ffcfa479f46507d5b3562bcd58db",
-    "tools/turn_context.py": "3907975b5ee1c27164ae8966a5bfae9b27cab27eb2b900984f3bbcd3b833f67e",
+    "tools/state_commit.py": "e55e9c986ec3daca0ea4d0895555a04a25dabc35f5c51d28092bb54c65165440",
+    "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
+    "tools/turn_context.py": "82670ca59ccdfab819f4e39a6e69ccaa3edc99d0fc67d7dc835f202c8912b1eb",
     "tools/validate_runtime.py": "c6c417015f0d5c24de1543e1696f6d86994c1978d7c41dd37f3c5c430b8c20a0",
-    "tools/build_release.py": "2dd473330cc9cba68b60c1852d5a6b00731c1a1954594487a0ccc20681792c23",
+    "tools/build_release.py": "6d5f9764b88a4399cd6d185698982e05e886c5824439b8efc593ee8207bdaee1",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -592,9 +594,7 @@ def _read(root: Path, relative: str, overrides: dict[str, bytes], *, required: b
         path = _safe_path(root, relative, allow_missing=not required)
         if not path.is_file():
             return None
-        require(path.stat().st_size <= MAX_TEXT_BYTES, f"File too large: {relative}")
-        with path.open("rb") as stream:
-            data = stream.read(MAX_TEXT_BYTES + 1)
+        data = read_bounded(path, MAX_TEXT_BYTES)
     require(0 < len(data) <= MAX_TEXT_BYTES, f"Empty or oversized document: {relative}")
     require(not data.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM is forbidden: {relative}")
     try:
@@ -1108,9 +1108,7 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
         _safe_path(root, relative)
     for relative, expected in REVIEWED_OPERATIONAL_SHA256.items():
         path = _safe_path(root, relative)
-        with path.open("rb") as stream:
-            data = stream.read(MAX_TEXT_BYTES + 1)
-        require(len(data) <= MAX_TEXT_BYTES, f"Oversized operational file: {relative}")
+        data = read_bounded(path, MAX_TEXT_BYTES)
         require(hashlib.sha256(data).hexdigest() == expected, f"Reviewed operational fingerprint mismatch: {relative}")
     if check_transactions:
         _check_unfinished_transactions(root)
@@ -1198,7 +1196,8 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
         require(lore is None and not characters, "Lore stage has later material")
     if stage == "await-characters":
         require(story is None, "Character stage has story material")
-    if stage in {"await-final-settings", "playable", "playing", "between-adventures", "complete"}:
+    if (stage in {"await-final-settings", "playable", "playing", "between-adventures", "complete"} or
+            (stage == "await-story" and story is not None)):
         if not turn:
             require(story is not None, "Campaign story is missing")
             _validate_story(story, campaign_id)

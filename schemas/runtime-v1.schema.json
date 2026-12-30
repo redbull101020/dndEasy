@@ -373,6 +373,542 @@
           "required": [
             "op"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "campaign-initialize"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxProperties": 100
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "fields"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "lore-approve"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "introduction": {
+              "type": "string",
+              "minLength": 1
+            },
+            "constants": {
+              "type": "string",
+              "minLength": 1
+            },
+            "history": {
+              "type": "string",
+              "minLength": 1
+            },
+            "locations": {
+              "type": "string",
+              "minLength": 1
+            },
+            "spoilers": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "introduction",
+            "constants",
+            "history",
+            "locations",
+            "spoilers"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "characters-approve"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "heroes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "actor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^pc-[a-z0-9](?:[a-z0-9-]{0,27}[a-z0-9])?$"
+                  },
+                  "fields": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "maxProperties": 100
+                  },
+                  "sections": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "maxProperties": 100
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "actor",
+                  "fields"
+                ]
+              },
+              "maxItems": 12
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "heroes"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "story-approve"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "introduction": {
+              "type": "string",
+              "minLength": 1
+            },
+            "goal": {
+              "type": "string",
+              "minLength": 1
+            },
+            "endings": {
+              "type": "string",
+              "minLength": 1
+            },
+            "spoilers": {
+              "type": "string",
+              "minLength": 1
+            },
+            "beats": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxItems": 10
+            },
+            "target_level": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "introduction",
+            "goal",
+            "endings",
+            "spoilers",
+            "beats",
+            "target_level"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "adventure-approve"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "introduction": {
+              "type": "string",
+              "minLength": 1
+            },
+            "objective": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pressure": {
+              "type": "string",
+              "minLength": 1
+            },
+            "difficulty": {
+              "type": "string",
+              "minLength": 1
+            },
+            "success": {
+              "type": "string",
+              "minLength": 1
+            },
+            "failure": {
+              "type": "string",
+              "minLength": 1
+            },
+            "abandon": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scenario": {
+              "type": "string",
+              "minLength": 1
+            },
+            "participants": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "actor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^pc-[a-z0-9](?:[a-z0-9-]{0,27}[a-z0-9])?$"
+                  },
+                  "success": {
+                    "type": "object",
+                    "properties": {
+                      "description": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "gp": {
+                        "type": "integer"
+                      },
+                      "xp": {
+                        "type": "integer"
+                      },
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "integer"
+                        }
+                      },
+                      "markers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "maxItems": 64
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "description",
+                      "gp",
+                      "xp"
+                    ]
+                  },
+                  "failure": {
+                    "type": "object",
+                    "properties": {
+                      "description": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "gp": {
+                        "type": "integer"
+                      },
+                      "xp": {
+                        "type": "integer"
+                      },
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "integer"
+                        }
+                      },
+                      "markers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "maxItems": 64
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "description",
+                      "gp",
+                      "xp"
+                    ]
+                  },
+                  "abandon": {
+                    "type": "object",
+                    "properties": {
+                      "description": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "gp": {
+                        "type": "integer"
+                      },
+                      "xp": {
+                        "type": "integer"
+                      },
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "integer"
+                        }
+                      },
+                      "markers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "maxItems": 64
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "description",
+                      "gp",
+                      "xp"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "actor",
+                  "success",
+                  "failure",
+                  "abandon"
+                ]
+              },
+              "maxItems": 12
+            },
+            "reward_items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/item"
+              },
+              "maxItems": 64
+            },
+            "reward_truths": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/truth"
+              },
+              "maxItems": 64
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "introduction",
+            "objective",
+            "pressure",
+            "difficulty",
+            "success",
+            "failure",
+            "abandon",
+            "scenario",
+            "participants"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "settings-finalize"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxProperties": 100
+            },
+            "scene": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "situation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "visible_entities": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "immediate_dangers": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "recent_context": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "location",
+                "situation"
+              ]
+            },
+            "house_rules": {
+              "type": "string",
+              "minLength": 1
+            },
+            "rulings": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "fields",
+            "scene",
+            "house_rules",
+            "rulings"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "character-replace"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "retire": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^pc-[a-z0-9](?:[a-z0-9-]{0,27}[a-z0-9])?$"
+            },
+            "hero": {
+              "type": "object",
+              "properties": {
+                "actor": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^pc-[a-z0-9](?:[a-z0-9-]{0,27}[a-z0-9])?$"
+                },
+                "fields": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "maxProperties": 100
+                },
+                "sections": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "maxProperties": 100
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "actor",
+                "fields"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "retire",
+            "hero"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "adventure-activate"
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "adventure_id": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[0-9]{4}$"
+            },
+            "scene": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "situation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "visible_entities": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "immediate_dangers": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "recent_context": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "location",
+                "situation"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "approved",
+            "adventure_id"
+          ]
         }
       ]
     },

@@ -51,6 +51,21 @@ class DistributionTests(unittest.TestCase):
                         launcher.verify_sources(self.root)
                     path.write_bytes(original)
 
+    def test_replacement_between_metadata_lookup_and_read_is_rejected(self):
+        name = "README.md"
+        path = self.root / name
+        substitute = self.root / "replacement.md"
+        substitute.write_bytes(path.read_bytes())
+        original_open = Path.open
+
+        def swap(target, *args, **kwargs):
+            if target == path:
+                substitute.replace(target)
+            return original_open(target, *args, **kwargs)
+
+        with patch.object(Path, "open", swap), self.assertRaisesRegex(ValueError, "Distribution file changed"):
+            launcher.read_file(self.root, name)
+
     def test_modified_manifest_itself_is_rejected(self):
         (self.root / "TRUSTED.json").write_bytes(b"{}\nchanged\n")
         with self.assertRaisesRegex(ValueError, "Unexpected TRUSTED"):

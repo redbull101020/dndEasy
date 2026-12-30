@@ -12,6 +12,23 @@ from test_validate_runtime import Fixture
 
 
 class WireContract(unittest.TestCase):
+    def test_workshop_drafts_require_explicit_boolean_approval(self):
+        validator = Draft202012Validator(SCHEMA)
+        examples = json.loads(Path(__file__).with_name("workshops.example.json").read_bytes())
+        for request in examples:
+            mutation = request["mutations"][0]
+            with self.subTest(op=mutation["op"]):
+                self.assertIs(mutation["approved"], False)
+                validator.validate(request)
+                validate_intent(request)
+                mutation["approved"] = True
+                validator.validate(request)
+                validate_intent(request)
+                del mutation["approved"]
+                self.assertFalse(validator.is_valid(request))
+                with self.assertRaises(InputError):
+                    validate_intent(request)
+
     def test_examples_and_versions(self):
         published = json.loads((Path(__file__).resolve().parents[1] / "schemas/runtime-v1.schema.json").read_bytes())
         self.assertEqual(published, SCHEMA)

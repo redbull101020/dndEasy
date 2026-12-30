@@ -14,7 +14,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1]
-SCENARIOS = ("setup_check.py", "accept.py", "items_check.py", "lifecycle_check.py")
+SCENARIOS = ("setup_check.py", "accept.py", "items_check.py", "lifecycle_check.py", "workshops_check.py")
 PYTHON = [sys.executable, "-I", "-B", "-S", "-X", "utf8"]
 
 
@@ -97,7 +97,7 @@ def main() -> None:
             shutil.copyfile(HERE / name, work / name)
             subprocess.run([*PYTHON, name], cwd=work, check=True, timeout=360)
             check_pristine(pristine, pins)
-        print("\nPASS 4 CLI scenarios, pristine template unchanged", flush=True)
+        print(f"\nPASS {len(SCENARIOS)} CLI scenarios, pristine template unchanged", flush=True)
         if args.with_compatibility:
             runner = HERE.parent / "compatibility" / "run.py"
             subprocess.run([*PYTHON, str(runner), "--template", str(pristine)],
