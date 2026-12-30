@@ -12,27 +12,25 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-class ValidationError(Exception):
-    pass
+from transaction_store import iter_transaction_statuses
+from runtime_model import (ADVENTURE_ID, CAMPAIGN_ID, CHARACTER_ID, DIGEST, FORMAT_VERSION,
+                           MAX_TEXT_BYTES, RECENT_CONTEXT_MAX_CHARS, REPARSE, STAGES,
+                           ValidationError, _sections, allowed_target, canonical_number, field, require, timestamp)
 
 
-STAGES = (
-    "new", "await-lore", "await-characters", "await-story",
-    "await-final-settings", "playable", "playing", "between-adventures", "complete",
-)
-CHARACTER_ID = re.compile(r"pc-[a-z0-9](?:[a-z0-9-]{0,27}[a-z0-9])?")
-ADVENTURE_ID = re.compile(r"[0-9]{4}")
-CAMPAIGN_ID = re.compile(r"[0-9a-f]{32}")
-DIGEST = re.compile(r"[0-9a-f]{64}")
-MAX_TEXT_BYTES = 2 * 1024 * 1024
-REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-FORMAT_VERSION = 4
-RECENT_CONTEXT_MAX_CHARS = 4096
 BASE_FILES = ("CAMPAIGN.md", "SAVE.md", "AGENTS.md", "PROJECT_INSTRUCTIONS.md")
 BASE_DIRS = ("characters", "adventures", "transactions", "workshops", "references", "journal", "backups", "tools")
 REVIEWED_OPERATIONAL_SHA256 = {
-    "AGENTS.md": "6c3dc57a22cd2e9da50c6f1763e8ce266ef29fcc8d824f89d9704669c0113b61",
-    "PROJECT_INSTRUCTIONS.md": "a20f0128de220d467669bb93fc782130d60945fd2ef2b166c62eb31e9df3cf22",
+    "SETUP_GUIDE.md": "fdda2e76e0285dd5991742509cfbfac9d76b745a8c6fb171229d5b3e42bc3cff",
+    "tools/cli_errors.py": "b3584e8416ef61f19dde792ba9f9f5a8b34ee237ecb11912dbf7b62763e9b5f2",
+    "tools/runtime_model.py": "b129a01dbdd6917a98909f10ef5305d8d08c2993f32d378c6dd815e8e314d7ec",
+    "tools/protocol.py": "b2df1c43f83bfd5e992343117793abedf09c6fa808e7325c1e74da36c5d53b5c",
+    "tools/snapshot.py": "afeb3b7cc4f8b95b427cca5826c5635e086b188f43f19360a5efab9f155a13e9",
+    "tools/transaction_store.py": "be764c2bcb54bb22260e6db07b779ac2d842a8d3524c4cc3e2be726698c7460c",
+    "tools/transaction_rules.py": "f32f399df1a59af6817199af20a61b7da9dba8b528708e2fafdf8626d06a05dc",
+    "tools/transaction_checks.py": "1ba101ae404f1270074da788cc2c440ec1fc3d1c85fa4c7da38ba2d1e9647119",
+    "AGENTS.md": "93c50deddc1c6fb404a101a646cca5a9680456faf850843052ca9874d031ce88",
+    "PROJECT_INSTRUCTIONS.md": "2b28577a092f6567ea16c3e244eea13d2445924f141742fc3007ca9f809ef6e1",
     "workshops/COORDINATOR_GUIDE.md": "9c4e7b1210395563af5a33c6f96a4b4ef4794f974b8e77e569c7d4169db4cc3c",
     "workshops/LORE_GUIDE.md": "e70002f828c97d170406bd29e537823307fedc39c4dcc4781b57d295df270bfd",
     "workshops/CHARACTER_GUIDE.md": "a95d24daf514096fffa87f698c630bce82c65cfbf323cd953415a845034f61fb",
@@ -42,11 +40,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "46588f8ff806265a233a2a1f0f78ecb07ac56f92907121fba2b64cb497e3cda5",
-    "tools/state_render.py": "0f3f0065014005284402095632ee16037c774d7dc995a998c3f2996cd47635be",
-    "tools/turn_context.py": "9dec3e6e880d1ecfa2e3c7ec119d6863827714398383c739a252ce283616c061",
-    "tools/validate_runtime.py": "fe7e15a28c176566f0c7d3d0aaef2c64330751c43327c5d442330ee05d2e4c2d",
-    "tools/build_release.py": "559f3c14466bd201a0ca0e06cdf52921cac427185c054e0869e6352019552b2b",
+    "tools/state_commit.py": "ac1bfe4353c777194d199bea392d93a99c2564537252546d054d9459521dc2e8",
+    "tools/state_render.py": "a4a1a04e3005b559dc57d33e12c3e07eec8de56f95bc84f2255a3256ac11ce85",
+    "tools/turn_context.py": "85004b17055f2fe5b16ea1f8b1a59ad9d40116a5d681cfd3cfb7fc7dce083b27",
+    "tools/validate_runtime.py": "c6c417015f0d5c24de1543e1696f6d86994c1978d7c41dd37f3c5c430b8c20a0",
+    "tools/build_release.py": "1da565382d5fac91511bedc8e1212740b6eeff7af8c783213fa7051785f28521",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -571,35 +569,25 @@ def reward_grants(section: str, participants: list[str], relative: str) -> dict[
     return grants
 
 
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValidationError(message)
-
-
 def _safe_path(root: Path, relative: str, *, directory: bool = False, allow_missing: bool = False) -> Path:
-    require(relative == relative.replace("\\", "/"), "Unsafe path separator")
-    parts = Path(relative).parts
-    require(parts and not any(part in {"", ".", ".."} for part in parts), f"Unsafe path: {relative}")
+    parts = relative.split("/")
+    require(all(part and part not in {".", ".."} and "\\" not in part and ":" not in part
+                and part == part.rstrip(" .") for part in parts), f"Unsafe path: {relative}")
     current = root
-    for part in parts:
+    for index, part in enumerate(parts):
         current = current / part
-        if current.exists() or current.is_symlink():
-            require(not current.is_symlink(), f"Symlink is forbidden: {relative}")
-            require(not current.stat().st_file_attributes & REPARSE if hasattr(current.stat(), "st_file_attributes") else True,
-                    f"Reparse point is forbidden: {relative}")
-    resolved = current.resolve(strict=False)
-    require(resolved == root or root in resolved.parents, f"Path escapes project: {relative}")
-    if not allow_missing:
-        require(current.is_dir() if directory else current.is_file(), f"Missing {'directory' if directory else 'file'}: {relative}")
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            require(allow_missing, f"Missing {'directory' if directory else 'file'}: {relative}")
+            continue
+        require(not stat.S_ISLNK(info.st_mode), f"Symlink is forbidden: {relative}")
+        require(not getattr(info, "st_file_attributes", 0) & REPARSE, f"Reparse point is forbidden: {relative}")
+        if index < len(parts) - 1 or directory:
+            require(stat.S_ISDIR(info.st_mode), f"Missing directory: {relative}")
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, f"Unsafe file: {relative}")
     return current
-
-
-def allowed_target(relative: str) -> bool:
-    if relative in {"CAMPAIGN.md", "SAVE.md", "LORE.md", "CAMPAIGN_STORY.md"}:
-        return True
-    if relative.startswith("characters/") and relative.endswith(".md"):
-        return CHARACTER_ID.fullmatch(relative[11:-3]) is not None
-    return re.fullmatch(r"adventures/(?!0000)[0-9]{4}\.md", relative) is not None
 
 
 def _read(root: Path, relative: str, overrides: dict[str, bytes], *, required: bool = True) -> bytes | None:
@@ -611,7 +599,8 @@ def _read(root: Path, relative: str, overrides: dict[str, bytes], *, required: b
         if not path.is_file():
             return None
         require(path.stat().st_size <= MAX_TEXT_BYTES, f"File too large: {relative}")
-        data = path.read_bytes()
+        with path.open("rb") as stream:
+            data = stream.read(MAX_TEXT_BYTES + 1)
     require(0 < len(data) <= MAX_TEXT_BYTES, f"Empty or oversized document: {relative}")
     require(not data.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM is forbidden: {relative}")
     try:
@@ -627,42 +616,6 @@ def _read(root: Path, relative: str, overrides: dict[str, bytes], *, required: b
 def _text(root: Path, relative: str, overrides: dict[str, bytes], *, required: bool = True) -> str | None:
     data = _read(root, relative, overrides, required=required)
     return data.decode("utf-8") if data is not None else None
-
-
-def _sections(text: str, title: str, headings: tuple[str, ...], relative: str) -> dict[str, str]:
-    require(text.startswith(f"# {title}\n"), f"Invalid title: {relative}")
-    found = re.findall(r"(?m)^## ([^\n]+)$", text)
-    require(found == list(headings), f"Invalid section order: {relative}")
-    result: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        start = text.index(f"## {heading}\n") + len(f"## {heading}\n")
-        end = text.index(f"## {headings[index + 1]}\n", start) if index + 1 < len(headings) else len(text)
-        result[heading] = text[start:end].strip()
-        require(result[heading] != "", f"Empty section {heading}: {relative}")
-    return result
-
-
-def field(text: str, key: str, relative: str) -> str:
-    values = re.findall(rf"(?m)^- {re.escape(key)}:[ \t]*(.*)$", text)
-    require(len(values) == 1, f"Field {key} occurs {len(values)} times: {relative}")
-    value = values[0].strip()
-    require(value != "" and len(value) <= 8192, f"Empty or oversized {key}: {relative}")
-    return value
-
-
-def canonical_number(value: str, key: str, relative: str, *, maximum: int = 2_147_483_647) -> int:
-    require(re.fullmatch(r"0|[1-9][0-9]*", value) is not None, f"Invalid {key}: {relative}")
-    number = int(value)
-    require(number <= maximum, f"Excessive {key}: {relative}")
-    return number
-
-
-def timestamp(value: str, key: str, relative: str) -> None:
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as error:
-        raise ValidationError(f"Invalid {key}: {relative}") from error
-    require(parsed.tzinfo is not None, f"Timezone missing in {key}: {relative}")
 
 
 def _validate_source(root: Path, campaign: dict[str, str], turn: bool) -> None:
@@ -963,14 +916,8 @@ def _validate_scenes(section: str, characters: dict[str, dict[str, object]], sta
 
 
 def _check_unfinished_transactions(root: Path) -> None:
-    folder = _safe_path(root, "transactions", directory=True)
-    for candidate in folder.iterdir():
-        if candidate.is_dir() and re.fullmatch(r"[0-9]{8}", candidate.name):
-            status = candidate / "status"
-            require(status.is_file() and status.read_text(encoding="ascii").strip() in {"committed", "aborted"},
-                    f"Unfinished transaction: {candidate.name}")
-            if status.read_text(encoding="ascii").strip() == "aborted":
-                require((candidate / "abort.json").is_file(), f"Aborted transaction has no reason: {candidate.name}")
+    for candidate, status in iter_transaction_statuses(root):
+        require(status in {"committed", "aborted"}, f"Unfinished transaction: {candidate.name}")
 
 
 def _linked_document(root: Path, relative: str, overlay: dict[str, bytes], metadata: str,
@@ -988,71 +935,7 @@ def _linked_document(root: Path, relative: str, overlay: dict[str, bytes], metad
     return data.decode("utf-8")
 
 
-def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | None = None,
-             check_transactions: bool = True) -> dict[str, object]:
-    root = root.resolve(strict=True)
-    overlay = overrides or {}
-    require(all(allowed_target(name) for name in overlay), "Overlay contains forbidden target")
-    for relative in BASE_DIRS:
-        _safe_path(root, relative, directory=True)
-    for relative in BASE_FILES:
-        _safe_path(root, relative)
-    for relative, expected in REVIEWED_OPERATIONAL_SHA256.items():
-        data = _read(root, relative, {})
-        assert data is not None
-        require(hashlib.sha256(data).hexdigest() == expected, f"Reviewed operational fingerprint mismatch: {relative}")
-    if check_transactions:
-        _check_unfinished_transactions(root)
-    campaign_text = _text(root, "CAMPAIGN.md", overlay)
-    save_text = _text(root, "SAVE.md", overlay)
-    assert campaign_text is not None and save_text is not None
-    campaign = _sections(campaign_text, "Campaign", CAMPAIGN_SECTIONS, "CAMPAIGN.md")
-    save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
-    cmeta, smeta = campaign["Metadata"], save["Metadata"]
-    require(field(campaign["Character Creation"], "Player character HP bonus per level", "CAMPAIGN.md") ==
-            str(PLAYER_CHARACTER_HP_BONUS_PER_LEVEL), "Invalid fixed player character HP bonus")
-    require(field(cmeta, "Format version", "CAMPAIGN.md") == str(FORMAT_VERSION), "Campaign is not v4")
-    require(field(smeta, "Format version", "SAVE.md") == str(FORMAT_VERSION), "Save is not v4")
-    campaign_id = field(cmeta, "Campaign ID", "CAMPAIGN.md")
-    require(field(smeta, "Campaign ID", "SAVE.md") == campaign_id, "Campaign ID mismatch")
-    config_rev = canonical_number(field(cmeta, "Configuration revision", "CAMPAIGN.md"), "Configuration revision", "CAMPAIGN.md")
-    save_rev = canonical_number(field(smeta, "Save revision", "SAVE.md"), "Save revision", "SAVE.md")
-    applied_rev = canonical_number(field(smeta, "Campaign configuration revision", "SAVE.md"), "Campaign configuration revision", "SAVE.md")
-    require(applied_rev <= config_rev, "Save applies future configuration")
-    stage = field(smeta, "Workflow stage", "SAVE.md")
-    require(stage in STAGES, "Invalid workflow stage")
-    if turn:
-        require(stage in {"playable", "playing"}, "Turn validator is only for an ordinary active adventure")
-    config_status = field(cmeta, "Configuration status", "CAMPAIGN.md")
-    campaign_status = field(smeta, "Campaign status", "SAVE.md")
-    require(config_status in {"setup-required", "ready"} and campaign_status in {"setup-required", "active", "paused", "ended"}, "Invalid status")
-    if stage == "new":
-        require(config_rev == save_rev == applied_rev == 0 and campaign_id == "not-set", "New stage must be pristine")
-        require(field(cmeta, "Updated at", "CAMPAIGN.md") == field(smeta, "Updated at", "SAVE.md") == "not-set", "Pristine timestamp mismatch")
-    else:
-        require(CAMPAIGN_ID.fullmatch(campaign_id) is not None and config_rev > 0 and save_rev > 0, "Campaign not initialized")
-        timestamp(field(cmeta, "Updated at", "CAMPAIGN.md"), "Updated at", "CAMPAIGN.md")
-        timestamp(field(smeta, "Updated at", "SAVE.md"), "Updated at", "SAVE.md")
-        require(applied_rev == config_rev, "Configuration/save revision mismatch")
-    _validate_source(root, campaign, turn)
-    if stage not in {"new"}:
-        upstream = (
-            (campaign["Rules Baseline"], ("Rules edition", "Baseline reference", "Baseline reference access")),
-            (campaign["Party Setup"], ("Target party size",)),
-            (campaign["Character Creation"], ("Starting level", "Ability score method", "HP method", "Allowed character sources")),
-            (campaign["Content Boundaries"], ("Lines", "Veils", "Ask-before topics", "Stop/pause signal")),
-        )
-        for section, keys in upstream:
-            for key in keys:
-                require(field(section, key, "CAMPAIGN.md") != "not-set", f"Missing prerequisite {key}")
-        require(field(campaign["Rules Baseline"], "Rules edition", "CAMPAIGN.md") in {"dnd-5e-2014", "dnd-5e-2024"}, "Unsupported rules edition")
-        target_size = canonical_number(field(campaign["Party Setup"], "Target party size", "CAMPAIGN.md"), "Target party size", "CAMPAIGN.md", maximum=12)
-        require(1 <= target_size <= 12, "Target party size must be 1-12")
-        method = field(campaign["Character Creation"], "Ability score method", "CAMPAIGN.md").lower()
-        if any(token in method for token in ("roll", "брос", "куб")):
-            require(field(campaign["Roll Policy"], "Roll authority", "CAMPAIGN.md") != "not-set", "Random abilities need roll authority before creation")
-    item_truths = parse_item_truth_registry(save["DM Private State"])
-    item_effect_events = parse_item_effect_ledger(save["DM Private State"])
+def _load_roster(root, overlay, save, save_rev, campaign_id, item_truths, item_effect_events) -> dict:
     roster_section = save["Player Characters"]
     characters: dict[str, dict[str, object]] = {}
     if roster_section != "none":
@@ -1073,6 +956,10 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
             require(hashlib.sha256(data).hexdigest() == expected_hash, f"Character SHA-256 mismatch: {character_id}")
             characters[character_id] = _validate_character(data.decode("utf-8"), character_id, campaign_id, revision,
                                                            item_truths, item_effect_events)
+    return characters
+
+
+def _validate_inventory_state(characters, item_truths, item_effect_events) -> None:
     item_catalog: dict[str, dict[str, object]] = {}
     unique_item_owners: dict[str, str] = {}
     trigger_counts: dict[tuple[str, str], int] = {}
@@ -1128,6 +1015,109 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
                 curse_status = item_curse_status(item_id, character_id, truth, item_effect_events)
                 require(truth["knowledge"] == "identified" and item_definition(item) == identified_projection(truth, curse_status),
                         f"Identified item differs from Item Truth: {item_id}")
+
+
+def _completed_adventures(root, overlay, save, save_rev, turn, characters, active, candidate) -> set[str]:
+    ledger = save["Adventure Ledger"]
+    completed: set[str] = set()
+    if ledger != "none":
+        for line in ledger.splitlines():
+            match = re.fullmatch(r"- Adventure: ([0-9]{4}) \| result: (success|failure|abandon) \| reward: granted \| save-revision: ([1-9][0-9]*) \| sha256: ([0-9a-f]{64})", line)
+            require(match is not None, "Invalid adventure ledger line")
+            adventure_id = match.group(1)
+            require(adventure_id not in completed and int(match.group(3)) <= save_rev, "Duplicate or future adventure reward")
+            if not turn:
+                previous = _read(root, f"adventures/{adventure_id}.md", overlay)
+                assert previous is not None
+                require(hashlib.sha256(previous).hexdigest() == match.group(4), "Completed adventure hash mismatch")
+                previous_sections = _sections(previous.decode("utf-8"), f"Adventure {adventure_id}",
+                                              ADVENTURE_SECTIONS, f"adventures/{adventure_id}.md")
+                previous_participants = [item.strip() for item in field(previous_sections["Metadata"], "Participants",
+                                               f"adventures/{adventure_id}.md").split(",")]
+                previous_grants = reward_grants(previous_sections["Rewards"], previous_participants,
+                                                f"adventures/{adventure_id}.md")
+                for character_id in previous_participants:
+                    require(character_id in characters and characters[character_id]["awards"].get(adventure_id) ==
+                            {"result": match.group(2), **previous_grants[(match.group(2), character_id)]},
+                            f"Completed adventure award missing/mismatched: {adventure_id}/{character_id}")
+            completed.add(adventure_id)
+        require(active not in completed and candidate not in completed, "Closed adventure cannot be reactivated")
+    if not turn:
+        for character_id, character in characters.items():
+            require(set(character["awards"]) <= completed,
+                    f"Character has an award absent from adventure ledger: {character_id}")
+    return completed
+
+
+def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | None = None,
+             check_transactions: bool = True) -> dict[str, object]:
+    root = root.resolve(strict=True)
+    overlay = overrides or {}
+    require(all(allowed_target(name) for name in overlay), "Overlay contains forbidden target")
+    for relative in BASE_DIRS:
+        _safe_path(root, relative, directory=True)
+    for relative in BASE_FILES:
+        _safe_path(root, relative)
+    for relative, expected in REVIEWED_OPERATIONAL_SHA256.items():
+        path = _safe_path(root, relative)
+        with path.open("rb") as stream:
+            data = stream.read(MAX_TEXT_BYTES + 1)
+        require(len(data) <= MAX_TEXT_BYTES, f"Oversized operational file: {relative}")
+        require(hashlib.sha256(data).hexdigest() == expected, f"Reviewed operational fingerprint mismatch: {relative}")
+    if check_transactions:
+        _check_unfinished_transactions(root)
+    campaign_text = _text(root, "CAMPAIGN.md", overlay)
+    save_text = _text(root, "SAVE.md", overlay)
+    assert campaign_text is not None and save_text is not None
+    campaign = _sections(campaign_text, "Campaign", CAMPAIGN_SECTIONS, "CAMPAIGN.md")
+    save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
+    cmeta, smeta = campaign["Metadata"], save["Metadata"]
+    require(field(campaign["Character Creation"], "Player character HP bonus per level", "CAMPAIGN.md") ==
+            str(PLAYER_CHARACTER_HP_BONUS_PER_LEVEL), "Invalid fixed player character HP bonus")
+    require(field(cmeta, "Format version", "CAMPAIGN.md") == str(FORMAT_VERSION), "Campaign is not v4")
+    require(field(smeta, "Format version", "SAVE.md") == str(FORMAT_VERSION), "Save is not v4")
+    campaign_id = field(cmeta, "Campaign ID", "CAMPAIGN.md")
+    require(field(smeta, "Campaign ID", "SAVE.md") == campaign_id, "Campaign ID mismatch")
+    config_rev = canonical_number(field(cmeta, "Configuration revision", "CAMPAIGN.md"), "Configuration revision", "CAMPAIGN.md")
+    save_rev = canonical_number(field(smeta, "Save revision", "SAVE.md"), "Save revision", "SAVE.md")
+    applied_rev = canonical_number(field(smeta, "Campaign configuration revision", "SAVE.md"), "Campaign configuration revision", "SAVE.md")
+    require(applied_rev <= config_rev, "Save applies future configuration")
+    stage = field(smeta, "Workflow stage", "SAVE.md")
+    require(stage in STAGES, "Invalid workflow stage")
+    if turn:
+        require(stage in {"playable", "playing"}, "Turn validator is only for an ordinary active adventure")
+    config_status = field(cmeta, "Configuration status", "CAMPAIGN.md")
+    campaign_status = field(smeta, "Campaign status", "SAVE.md")
+    require(config_status in {"setup-required", "ready"} and campaign_status in {"setup-required", "active", "paused", "ended"}, "Invalid status")
+    if stage == "new":
+        require(config_rev == save_rev == applied_rev == 0 and campaign_id == "not-set", "New stage must be pristine")
+        require(field(cmeta, "Updated at", "CAMPAIGN.md") == field(smeta, "Updated at", "SAVE.md") == "not-set", "Pristine timestamp mismatch")
+    else:
+        require(CAMPAIGN_ID.fullmatch(campaign_id) is not None and config_rev > 0 and save_rev > 0, "Campaign not initialized")
+        timestamp(field(cmeta, "Updated at", "CAMPAIGN.md"), "Updated at", "CAMPAIGN.md")
+        timestamp(field(smeta, "Updated at", "SAVE.md"), "Updated at", "SAVE.md")
+        require(applied_rev == config_rev, "Configuration/save revision mismatch")
+    _validate_source(root, campaign, turn)
+    if stage not in {"new"}:
+        upstream = (
+            (campaign["Rules Baseline"], ("Rules edition", "Baseline reference", "Baseline reference access")),
+            (campaign["Party Setup"], ("Target party size",)),
+            (campaign["Character Creation"], ("Starting level", "Ability score method", "HP method", "Allowed character sources")),
+            (campaign["Content Boundaries"], ("Lines", "Veils", "Ask-before topics", "Stop/pause signal")),
+        )
+        for section, keys in upstream:
+            for key in keys:
+                require(field(section, key, "CAMPAIGN.md") != "not-set", f"Missing prerequisite {key}")
+        require(field(campaign["Rules Baseline"], "Rules edition", "CAMPAIGN.md") in {"dnd-5e-2014", "dnd-5e-2024"}, "Unsupported rules edition")
+        target_size = canonical_number(field(campaign["Party Setup"], "Target party size", "CAMPAIGN.md"), "Target party size", "CAMPAIGN.md", maximum=12)
+        require(1 <= target_size <= 12, "Target party size must be 1-12")
+        method = field(campaign["Character Creation"], "Ability score method", "CAMPAIGN.md").lower()
+        if any(token in method for token in ("roll", "брос", "куб")):
+            require(field(campaign["Roll Policy"], "Roll authority", "CAMPAIGN.md") != "not-set", "Random abilities need roll authority before creation")
+    item_truths = parse_item_truth_registry(save["DM Private State"])
+    item_effect_events = parse_item_effect_ledger(save["DM Private State"])
+    characters = _load_roster(root, overlay, save, save_rev, campaign_id, item_truths, item_effect_events)
+    _validate_inventory_state(characters, item_truths, item_effect_events)
     _validate_scenes(save["Current Scenes"], characters, stage)
     if turn:
         for revision_key, digest_key in (("Lore revision", "Lore sha256"), ("Story revision", "Story sha256")):
@@ -1203,38 +1193,13 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
         require(config_status == "ready" and campaign_status in {"active", "paused", "ended"}, "Campaign not configured")
         require(field(campaign["Party Setup"], "Control mode", "CAMPAIGN.md") != "not-set",
                 "Control mode is required for play")
+        require(field(campaign["Party Setup"], "Absent controller policy", "CAMPAIGN.md") != "not-set",
+                "Absent controller policy is required for play")
         require("not-set" not in campaign_text, "Ready campaign retains not-set setting")
     else:
         require(config_status == campaign_status == "setup-required", "Setup stage status mismatch")
         require(active == "none", "Setup stage cannot have active adventure")
-    ledger = save["Adventure Ledger"]
-    completed: set[str] = set()
-    if ledger != "none":
-        for line in ledger.splitlines():
-            match = re.fullmatch(r"- Adventure: ([0-9]{4}) \| result: (success|failure|abandon) \| reward: granted \| save-revision: ([1-9][0-9]*) \| sha256: ([0-9a-f]{64})", line)
-            require(match is not None, "Invalid adventure ledger line")
-            adventure_id = match.group(1)
-            require(adventure_id not in completed and int(match.group(3)) <= save_rev, "Duplicate or future adventure reward")
-            if not turn:
-                previous = _read(root, f"adventures/{adventure_id}.md", overlay)
-                assert previous is not None
-                require(hashlib.sha256(previous).hexdigest() == match.group(4), "Completed adventure hash mismatch")
-                previous_sections = _sections(previous.decode("utf-8"), f"Adventure {adventure_id}",
-                                              ADVENTURE_SECTIONS, f"adventures/{adventure_id}.md")
-                previous_participants = [item.strip() for item in field(previous_sections["Metadata"], "Participants",
-                                               f"adventures/{adventure_id}.md").split(",")]
-                previous_grants = reward_grants(previous_sections["Rewards"], previous_participants,
-                                                f"adventures/{adventure_id}.md")
-                for character_id in previous_participants:
-                    require(character_id in characters and characters[character_id]["awards"].get(adventure_id) ==
-                            {"result": match.group(2), **previous_grants[(match.group(2), character_id)]},
-                            f"Completed adventure award missing/mismatched: {adventure_id}/{character_id}")
-            completed.add(adventure_id)
-        require(active not in completed and candidate not in completed, "Closed adventure cannot be reactivated")
-    if not turn:
-        for character_id, character in characters.items():
-            require(set(character["awards"]) <= completed,
-                    f"Character has an award absent from adventure ledger: {character_id}")
+    completed = _completed_adventures(root, overlay, save, save_rev, turn, characters, active, candidate)
     if stage in {"between-adventures", "complete"}:
         require(bool(completed), "No completed adventure in closed stage")
     if candidate != "none":
@@ -1242,7 +1207,9 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
     if active != "none":
         require(int(active) == len(completed) + 1, "Active adventure number must follow completed adventures")
     if stage == "playable":
-        require(campaign_status == "active", "Playable adventure must be active")
+        require(campaign_status in {"active", "paused"}, "Playable adventure must be active or paused")
+    if campaign_status == "paused":
+        require(stage in {"playable", "playing", "between-adventures"}, "Invalid paused stage")
     if stage == "playing":
         require(campaign_status in {"active", "paused"}, "Playing campaign status mismatch")
     require(save["Active Combat"].startswith("- Status: "), "Combat status missing")

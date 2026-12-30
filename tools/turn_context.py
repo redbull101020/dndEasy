@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
+if __name__ == "__main__":
+    # Compatibility entry. The supported command starts trusted.py directly.
+    import subprocess
+    import sys
+    from pathlib import Path
+    raise SystemExit(subprocess.call([sys.executable, "-I", "-B", "-S", "-X", "utf8",
+                                    str(Path(__file__).resolve().parents[1] / "trusted.py"),
+                                    "turn_context", *sys.argv[1:]]))
+
+from cli_errors import Parser, failure
 import hashlib
 import json
 import re
@@ -23,6 +32,7 @@ from v4_core import (
     _text,
     dm_private_sections,
     field,
+    item_curse_status,
     parse_equipment,
     parse_item_effect_ledger,
     parse_item_truth_registry,
@@ -52,6 +62,12 @@ PROFILE_OUTPUT_LIMITS = {
     "source": 14_000,
 }
 PAGE_CHARS = 4096
+RECENT_ITEM_EVENTS = 3
+AUTHORITY_SECTIONS = {
+    "party_setup": "Party Setup",
+    "content_boundaries": "Content Boundaries",
+    "roll_policy": "Roll Policy",
+}
 SOURCE_SECTIONS = {
     name: {*headings, "document"}
     for name, headings in (
@@ -295,10 +311,10 @@ def verify_linked(root: Path, save: dict[str, str], source_type: str,
 def policy_view(campaign: dict[str, str], configuration_revision: int,
                 known_configuration_revision: int | None) -> dict[str, object]:
     result: dict[str, object] = {
-        # Safety and roll authority remain explicit even when the caller already
-        # knows the rest of the stable campaign policy.
-        "roll_policy": campaign["Roll Policy"],
-        "content_boundaries": campaign["Content Boundaries"],
+        # Absence policy and consent are needed on every turn, even on a cache hit.
+        **{key: campaign[heading] for key, heading in AUTHORITY_SECTIONS.items()},
+        "player_preferences": campaign["Player Preferences"],
+        "world_and_rules_tracking": campaign["World and Rules Tracking"],
     }
     if known_configuration_revision == configuration_revision:
         result["changed"] = False
@@ -309,21 +325,11 @@ def policy_view(campaign: dict[str, str], configuration_revision: int,
         "play_style": campaign["Play Style"],
         "house_rules": campaign["House Rules"],
         "persistent_rulings": campaign["Persistent Rulings"],
-    })
-    if known_configuration_revision is not None:
-        result.update(session_policy(campaign))
-    return result
-
-
-def session_policy(campaign: dict[str, str]) -> dict[str, str]:
-    return {
         "rules_baseline": campaign["Rules Baseline"],
         "premise": campaign["Campaign Premise"],
         "narrative_direction": campaign["Narrative Direction"],
-        "party_setup": campaign["Party Setup"],
-        "world_and_rules_tracking": campaign["World and Rules Tracking"],
-        "player_preferences": campaign["Player Preferences"],
-    }
+    })
+    return result
 
 
 def private_operations(save: dict[str, str]) -> dict[str, str]:
@@ -435,6 +441,17 @@ def text_page(content: str, offset: int) -> dict[str, object]:
             "next_offset": end if end < len(content) else None}
 
 
+def page_policy(campaign: dict[str, str], profile: str, selection: dict) -> None:
+    """Keep page metadata bounded, including when the page itself is a long policy."""
+    policy = {key: campaign[heading] for key, heading in AUTHORITY_SECTIONS.items()}
+    selection["policy"] = policy
+    budget = PROFILE_DATA_LIMITS[profile] - len(compact_json({"player_visible": {}, "dm_private": {}}))
+    for key in sorted(policy, key=lambda name: len(compact_json(policy[name])), reverse=True):
+        if len(compact_json(selection)) <= budget:
+            break
+        policy[key] = {"source": "campaign", "section": AUTHORITY_SECTIONS[key]}
+
+
 def source_data(root: Path, sources: dict[str, str], save: dict[str, str], source_type: str,
                 section: str, actor: str | None, offset: int) -> dict:
     if source_type not in SOURCE_SECTIONS or section not in SOURCE_SECTIONS[source_type]:
@@ -456,6 +473,7 @@ def source_data(root: Path, sources: dict[str, str], save: dict[str, str], sourc
         selection["actor"] = actor
     if offset or len(raw) > PAGE_CHARS:
         selection.update(text_page(raw, offset))
+    page_policy(campaign_sections(root, sources), "source", selection)
     public = section in PUBLIC_SOURCE_SECTIONS[source_type]
     return {"player_visible": selection if public else {}, "dm_private": {} if public else selection}
 
@@ -483,7 +501,33 @@ def public_transition(raw: str, save: dict[str, str]) -> str:
     return "none"
 
 
-def paged_data(data: dict, profile: str, component: str | None, offset: int) -> dict:
+def private_item_view(save: dict[str, str], actor: str, card: dict, component: str | None) -> dict:
+    """Compute current state before replacing a long audit trail with a window."""
+    from transaction_rules import effect_available
+
+    def history(rows: list[dict], name: str) -> list[dict] | dict:
+        if len(rows) <= RECENT_ITEM_EVENTS or component == name:
+            return rows
+        return {"deferred": name, "total": len(rows), "recent": rows[-RECENT_ITEM_EVENTS:]}
+
+    item = card["id"]
+    truth = parse_item_truth_registry(save["DM Private State"]).get(item)
+    events = [event for event in parse_item_effect_ledger(save["DM Private State"]) if event["item"] == item]
+    state = {"knowledge": card["identification"], "curse_status": card["curse_status"], "available_effects": []}
+    if truth:
+        state["curse_status"] = item_curse_status(item, actor, truth, events)
+        state["available_effects"] = [
+            key for key, effect in truth["effects"].items() if effect_available(effect, item, actor, events)
+        ]
+        truth["attempts"] = history(truth["attempts"], "dm_private.item_truth.attempts")
+    return {
+        "item_state": state,
+        "item_truth": truth,
+        "item_effect_events": history(events, "dm_private.item_effect_events"),
+    }
+
+
+def paged_data(data: dict, profile: str, component: str | None, offset: int, campaign: dict[str, str]) -> dict:
     """Page only fields already selected for this validated, visibility-scoped projection."""
     entries = {}
     for scope, projection in data.items():
@@ -494,6 +538,8 @@ def paged_data(data: dict, profile: str, component: str | None, offset: int) -> 
                         entries[f"{scope}.{key}.{name}"] = (value, name)
             elif key not in {"stage", "next_action", "campaign_id"}:
                 entries[f"{scope}.{key}"] = (projection, key)
+                if key == "item_truth" and value and component == "dm_private.item_truth.attempts":
+                    entries[component] = (value, "attempts")
 
     if component is not None:
         if component not in entries:
@@ -503,14 +549,18 @@ def paged_data(data: dict, profile: str, component: str | None, offset: int) -> 
         plain = isinstance(value, str)
         selected = text_page(value if plain else compact_json(value), offset)
         selected.update({"component": component, "encoding": "text" if plain else "json"})
+        page_policy(campaign, profile, selected)
         return {scope: selected if component.startswith(scope + ".") else {} for scope in data}
 
     # Keep a complete Recent context. Replace optional oversized fields by explicit
     # page references. Repeating the same profile retrieves their full value.
     remaining = len(compact_json(data)) - PROFILE_DATA_LIMITS[profile]
     if remaining > 0:
-        sizes = [(len(compact_json(container[key])), path) for path, (container, key) in entries.items()]
-        for size, path in sorted(sizes, reverse=True):
+        # Page optional material first. Defer rights or boundaries only if they
+        # cannot fit alongside the mandatory scene and handoff.
+        sizes = [(key not in AUTHORITY_SECTIONS, len(compact_json(container[key])), path)
+                 for path, (container, key) in entries.items()]
+        for _optional, size, path in sorted(sizes, reverse=True):
             container, key = entries[path]
             marker = {"deferred": path}
             saving = size - len(compact_json(marker))
@@ -544,15 +594,14 @@ def session_data(root: Path, validation: dict, sources: dict[str, str], campaign
     if stage in routes:
         public["next_action"] = routes[stage]
         public["configuration_status"] = validation["configuration_status"]
+        public["campaign"] = {key: campaign[heading] for key, heading in AUTHORITY_SECTIONS.items()}
         if stage == "new":
             return data
-        public["campaign"] = {
+        public["campaign"].update({
             "rules_baseline": campaign["Rules Baseline"],
-            "content_boundaries": campaign["Content Boundaries"],
             "target_party_size": int(field(campaign["Party Setup"], "Target party size", "CAMPAIGN.md")),
             "character_creation": campaign["Character Creation"],
-            "roll_policy": campaign["Roll Policy"],
-        }
+        })
         if stage != "await-lore":
             public["party"] = summaries_for(root, [entry["id"] for entry in roster(save)], sources)
         if stage == "await-final-settings":
@@ -566,10 +615,7 @@ def session_data(root: Path, validation: dict, sources: dict[str, str], campaign
         "active_combat": save["Active Combat"],
         "active_quests": save["Active Quests"],
         "active_world_state": save["Active World State"],
-        "campaign": {
-            **policy_view(campaign, validation["configuration_revision"], None),
-            **session_policy(campaign),
-        },
+        "campaign": policy_view(campaign, validation["configuration_revision"], None),
     })
     private.update(private_operations(save))
     private["secret_facts"] = dm_private_sections(save["DM Private State"])["Secret Facts"]
@@ -594,9 +640,9 @@ def session_data(root: Path, validation: dict, sources: dict[str, str], campaign
 def assert_bootstrap_available(root: Path, candidate: dict, overlays: dict[str, bytes]) -> None:
     """Preflight the next model-facing bootstrap using the validated candidate bytes."""
     sources = {relative: content.decode("utf-8") for relative, content in overlays.items()}
-    data = session_data(root, candidate, sources, campaign_sections(root, sources),
-                        save_sections(root, sources))
-    envelope_with_metrics("bootstrap", candidate, sources, paged_data(data, "bootstrap", None, 0),
+    campaign = campaign_sections(root, sources)
+    data = session_data(root, candidate, sources, campaign, save_sections(root, sources))
+    envelope_with_metrics("bootstrap", candidate, sources, paged_data(data, "bootstrap", None, 0, campaign),
                           include_diagnostics=False)
 
 
@@ -654,7 +700,7 @@ def build_context(root: Path, profile: str, *, actor: str | None = None, item: s
     campaign = campaign_sections(root, sources)
     if profile in {"bootstrap", "session"}:
         data = session_data(root, validation, sources, campaign, save)
-        data = paged_data(data, profile, component, offset)
+        data = paged_data(data, profile, component, offset, campaign)
         return envelope_with_metrics(profile, validation, sources, data, include_diagnostics=debug)
     scenes = scene_blocks(save["Current Scenes"])
     scene_ids = [str(character_id) for character_id in scenes["current"]["player_characters"]]
@@ -706,8 +752,6 @@ def build_context(root: Path, profile: str, *, actor: str | None = None, item: s
         items = parse_items(sections["Inventory"], relative)
         if item not in items:
             raise ValidationError("Actor does not own the requested item")
-        truths = parse_item_truth_registry(save["DM Private State"])
-        events = parse_item_effect_ledger(save["DM Private State"])
         data = {
             "player_visible": {
                 "stage": field(metadata, "Workflow stage", "SAVE.md"),
@@ -716,10 +760,7 @@ def build_context(root: Path, profile: str, *, actor: str | None = None, item: s
                 "actor": item_actor_view(root, actor, sources),
                 "policy": policy,
             },
-            "dm_private": {
-                "item_truth": truths.get(item),
-                "item_effect_events": [event for event in events if event["item"] == item],
-            },
+            "dm_private": private_item_view(save, actor, items[item], component),
         }
     elif profile == "close":
         _path, adventure = verify_linked(root, save, "adventure", sources)
@@ -745,12 +786,12 @@ def build_context(root: Path, profile: str, *, actor: str | None = None, item: s
     raw = data["player_visible"]["last_transition"]
     data["dm_private"]["last_transition"] = raw
     data["player_visible"]["last_transition"] = public_transition(raw, save)
-    data = paged_data(data, profile, component, offset)
+    data = paged_data(data, profile, component, offset, campaign)
     return envelope_with_metrics(profile, validation, sources, data, include_diagnostics=debug)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--actor")
@@ -773,16 +814,12 @@ def main() -> int:
                                component=arguments.component, offset=arguments.offset,
                                expected_save_revision=arguments.expected_save_revision,
                                debug=arguments.debug)
-    except (ValidationError, OSError, ValueError) as error:
-        print(f"FAIL: {error}", file=sys.stderr)
-        return 1
+    except (ValidationError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
+            OverflowError, RecursionError) as error:
+        return failure(error, operation="turn_context")
     options = {"ensure_ascii": False, "sort_keys": True}
     if arguments.pretty:
         print(json.dumps(result, indent=2, **options))
     else:
         print(json.dumps(result, separators=(",", ":"), **options))
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

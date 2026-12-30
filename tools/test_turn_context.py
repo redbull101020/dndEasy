@@ -31,27 +31,27 @@ from v4_core import ValidationError, validate
 CONTEXT_METRIC_SNAPSHOTS = {
     1: {
         "session": (3227, 3644, 0.313149, 4142, 4559),
-        "turn": (2299, 2314, 0.313429, 2957, 2972),
-        "combat": (1917, 1917, 0.26135, 2577, 2577),
-        "item": (2823, 3299, 0.384867, 3483, 3959),
-        "close": (1627, 1744, 0.184008, 2376, 2493),
-        "source": (365, 365, 0.0971, 939, 939),
+        "turn": (3513, 3536, 0.478937, 4171, 4194),
+        "combat": (3131, 3139, 0.426858, 3793, 3801),
+        "item": (4124, 4608, 0.562236, 4783, 5267),
+        "close": (2841, 2966, 0.321307, 3590, 3715),
+        "source": (772, 772, 0.129032, 1431, 1431),
     },
     3: {
         "session": (3615, 4032, 0.237096, 4708, 5125),
-        "turn": (2670, 2685, 0.226983, 3507, 3522),
-        "combat": (2288, 2288, 0.194508, 3130, 3130),
-        "item": (2823, 3299, 0.373166, 3483, 3959),
-        "close": (2791, 2908, 0.202481, 3720, 3837),
-        "source": (853, 853, 0.189429, 1431, 1431),
+        "turn": (3884, 3907, 0.330188, 4722, 4745),
+        "combat": (3502, 3510, 0.297713, 4344, 4352),
+        "item": (4124, 4608, 0.545142, 4783, 5267),
+        "close": (4005, 4130, 0.290554, 4934, 5059),
+        "source": (1260, 1260, 0.187305, 1918, 1918),
     },
     12: {
         "session": (5368, 5785, 0.143173, 7262, 7679),
-        "turn": (4350, 4365, 0.137241, 5988, 6003),
-        "combat": (3968, 3968, 0.125189, 5611, 5611),
-        "item": (2823, 3299, 0.328218, 3483, 3959),
-        "close": (8032, 8149, 0.222925, 9762, 9879),
-        "source": (3049, 3049, 0.388358, 3629, 3629),
+        "turn": (5565, 5588, 0.175574, 7204, 7227),
+        "combat": (5183, 5191, 0.163522, 6826, 6834),
+        "item": (4125, 4609, 0.479595, 4785, 5269),
+        "close": (9247, 9372, 0.256647, 10979, 11104),
+        "source": (3457, 3457, 0.343092, 4120, 4120),
     },
 }
 MAX_SOURCE = ("adventure", "Rewards")
@@ -153,7 +153,7 @@ class TurnContextTests(unittest.TestCase):
                     selected = data["player_visible"] if public else data["dm_private"]
                     self.assertEqual(selected["source"], source_type)
                     self.assertEqual(selected["section"], section)
-                    self.assertEqual(set(context["source_hashes"]), {"SAVE.md", linked[source_type]})
+                    self.assertEqual(set(context["source_hashes"]), {"CAMPAIGN.md", "SAVE.md", linked[source_type]})
                     self.assertEqual(any(key.startswith("characters/") for key in context["source_hashes"]),
                                      source_type == "character")
         finally:
@@ -232,7 +232,8 @@ class TurnContextTests(unittest.TestCase):
             self.assertFalse(policy["changed"])
             self.assertEqual(
                 set(policy),
-                {"changed", "roll_policy", "content_boundaries"},
+                {"changed", "roll_policy", "content_boundaries", "party_setup",
+                 "world_and_rules_tracking", "player_preferences"},
             )
             changed = build_context(
                 fixture.root, "turn", actor="pc-01", known_configuration_revision=1
@@ -259,7 +260,7 @@ class TurnContextTests(unittest.TestCase):
         finally:
             fixture.close()
 
-    def test_item_is_scene_independent_and_constant_across_party_size(self) -> None:
+    def test_item_is_scene_independent_except_for_target_party_size(self) -> None:
         observed: list[tuple[int, int]] = []
         for party in (1, 12):
             fixture = Fixture("playing", party=party, included=tuple(range(1, party + 1)))
@@ -276,7 +277,10 @@ class TurnContextTests(unittest.TestCase):
                 self.assertEqual(visible["item"]["id"], "item-0001")
                 self.assertEqual(private["item_truth"]["id"], "item-0001")
                 self.assertNotIn("item-9999", compact_json(context["data"]))
-                observed.append((context["metrics"]["data_chars"], context["metrics"]["data_bytes"]))
+                # Only the number in the mandatory control policy grows from 1 to 12.
+                self.assertIn(f"Target party size: {party}", visible["policy"]["party_setup"])
+                digits = len(str(party))
+                observed.append((context["metrics"]["data_chars"] - digits, context["metrics"]["data_bytes"] - digits))
             finally:
                 fixture.close()
         self.assertEqual(observed[0], observed[1])
@@ -299,7 +303,9 @@ class TurnContextTests(unittest.TestCase):
             save_path.write_text(set_item_effect_ledger(base, many), encoding="utf-8", newline="\n")
             context = build_context(fixture.root, "item", actor="pc-01", item="item-0001")
             reference = context["data"]["dm_private"]["item_effect_events"]
-            self.assertEqual(reference, {"deferred": "dm_private.item_effect_events"})
+            self.assertEqual(reference["deferred"], "dm_private.item_effect_events")
+            self.assertEqual(reference["total"], 200)
+            self.assertEqual([row["tx"] for row in reference["recent"]], ["00000297", "00000298", "00000299"])
             pages = []
             offset = 0
             while offset is not None:
@@ -399,6 +405,11 @@ class TurnContextTests(unittest.TestCase):
                                 metrics["output_chars"], metrics["output_bytes"],
                             )
                             self.assertEqual(actual, CONTEXT_METRIC_SNAPSHOTS[party][profile])
+                            if party == 3 and profile == "turn":
+                                for rev, length in ((None, 4028), (2, 3142)):
+                                    default = build_context(fixture.root, "turn", actor="pc-01",
+                                                            known_configuration_revision=rev)
+                                    self.assertEqual(len(compact_json(default)), length)
                         observed[count][profile] = (metrics["data_chars"], metrics["data_bytes"])
                 self.assertEqual(observed[2], observed[200])
             finally:

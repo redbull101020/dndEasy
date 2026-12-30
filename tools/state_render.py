@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
+if __name__ == "__main__":
+    # Compatibility entry. The supported command starts trusted.py directly.
+    import subprocess
+    import sys
+    from pathlib import Path
+    raise SystemExit(subprocess.call([sys.executable, "-I", "-B", "-S", "-X", "utf8",
+                                    str(Path(__file__).resolve().parents[1] / "trusted.py"),
+                                    "state_render", *sys.argv[1:]]))
+
+from cli_errors import Parser, failure
 import hashlib
 import json
 import re
@@ -10,7 +19,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from state_commit import (
+from protocol import validate_intent
+from runtime_model import STATUS_ACTIONS, pause_action
+from transaction_rules import (
     check_mechanic,
     expected_effect_event,
     item_curse_status,
@@ -23,6 +34,7 @@ from state_commit import (
     validate_inventory_operation,
     write_durable,
 )
+from transaction_store import load_json, read_bounded, read_json, read_status, tx_path
 from v4_core import (
     ADVENTURE_SECTIONS,
     CHARACTER_ID,
@@ -31,7 +43,6 @@ from v4_core import (
     RECENT_CONTEXT_MAX_CHARS,
     SAVE_SECTIONS,
     ValidationError,
-    _safe_path,
     _sections,
     catalog_definition,
     currency_events,
@@ -46,6 +57,7 @@ from v4_core import (
     parse_items,
     parse_reward_item_truths,
     reward_grants,
+    timestamp,
     validate,
 )
 
@@ -588,6 +600,8 @@ def apply_mutations(save_text: str, characters: dict[str, str], mutations: objec
                 conditions = remove_list_line(conditions, entry)
             characters[actor] = update_character_section(characters[actor], actor, "Conditions and Effects", conditions)
             changed.add(actor)
+        elif operation in STATUS_ACTIONS:
+            save_text = set_field(save_text, "Campaign status", STATUS_ACTIONS[operation][1], "SAVE.md")
         elif operation == "combat-end":
             if set(mutation) != {"op"}:
                 raise ValidationError("Invalid combat end")
@@ -794,14 +808,14 @@ def apply_adventure_close(transaction_id: str, mechanic: dict, save_text: str, c
     return save_text, changed, f"adventure={adventure_id}; result={outcome}; reward=granted"
 
 
-def load_intent(folder: Path) -> tuple[dict, bytes]:
-    path = folder / "intent.json"
-    if not path.is_file() or path.stat().st_size > 1024 * 1024:
-        raise ValidationError("Missing or oversized intent.json")
-    raw = path.read_bytes()
+def load_intent(root: Path, folder: Path) -> tuple[dict, bytes]:
+    path = tx_path(root, folder, "intent.json")
+    if not path.is_file():
+        raise ValidationError("Missing intent.json")
+    raw = read_bounded(path, 1024 * 1024)
     if raw.startswith(b"\xef\xbb\xbf"):
         raise ValidationError("UTF-8 BOM is forbidden in intent.json")
-    intent = json.loads(raw.decode("utf-8"))
+    intent = load_json(raw, "intent.json")
     if (not isinstance(intent, dict) or not REQUIRED_FIELDS <= set(intent) or
             set(intent) - TOP_LEVEL_FIELDS or intent["schema_version"] != 1):
         raise ValidationError("Invalid intent shape")
@@ -811,72 +825,228 @@ def load_intent(folder: Path) -> tuple[dict, bytes]:
         raise ValidationError("Invalid intent revisions or reason")
     if "mechanic" in intent and not isinstance(intent["mechanic"], dict):
         raise ValidationError("Invalid intent mechanic")
+    validate_intent(intent)
     return intent, raw
 
 
-def render_record(path: Path) -> dict | None:
+def render_record(root: Path, folder: Path, name: str) -> dict | None:
+    path = tx_path(root, folder, name)
     if not path.exists():
         return None
-    if not path.is_file() or path.stat().st_size > 64 * 1024:
-        raise ValidationError("Invalid render manifest size")
-    record = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(record, dict) or set(record) != {"intent_sha256", "rendered_at", "files"} or
-            not isinstance(record["files"], dict) or not isinstance(record["rendered_at"], str) or
-            re.fullmatch(r"[0-9a-f]{64}", str(record["intent_sha256"])) is None):
-        raise ValidationError("Invalid render manifest")
-    for name, expected in record["files"].items():
-        if (name not in {"proposal.json", "new/SAVE.md"} and
-                not (name.startswith("new/characters/") and name.endswith(".md") and
-                     CHARACTER_ID.fullmatch(name[15:-3]))):
-            raise ValidationError("Invalid render output path")
+    record = read_json(path, 64 * 1024)
+    if (set(record) != {"transaction", "intent_sha256", "rendered_at", "files"} or
+            record["transaction"] != folder.name or not isinstance(record["rendered_at"], str) or
+            not isinstance(record["intent_sha256"], str) or
+            not re.fullmatch(r"[0-9a-f]{64}", record["intent_sha256"])):
+        raise ValidationError(f"Invalid render manifest for transaction {folder.name}: {name}")
+    timestamp(record["rendered_at"], "rendered_at", name)
+    files = record["files"]
+    mandatory = {"proposal.json", "new/SAVE.md"}
+    if not isinstance(files, dict) or not mandatory <= files.keys() or len(files) > 25:
+        raise ValidationError("Invalid render manifest files")
+    for relative, expected in files.items():
+        if relative not in mandatory and not (
+                relative.startswith("new/characters/") and relative.endswith(".md") and
+                CHARACTER_ID.fullmatch(relative[15:-3])):
+            raise ValidationError(f"Invalid render output path: {relative}")
         if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
-            raise ValidationError("Invalid render output hash")
+            raise ValidationError(f"Invalid render output hash: {relative}")
     return record
 
 
-def render(root: Path, transaction_id: str) -> dict[str, object]:
-    folder = transaction_folder(root, transaction_id)
-    status_path = folder / "status"
-    status = status_path.read_text(encoding="ascii").strip() if status_path.is_file() else None
-    if status not in {None, "rolled"}:
-        raise ValidationError("Renderer may only update an open or rolled transaction")
-    intent, intent_raw = load_intent(folder)
-    intent_hash = sha256(intent_raw)
-    def output_path(name: str) -> Path:
-        return _safe_path(root, f"transactions/{transaction_id}/{name}", allow_missing=True)
+def check_output(root: Path, folder: Path, name: str, prior: dict | None, pending: dict | None) -> Path:
+    """An interrupted replace can leave either the previous or the planned bytes."""
+    old = prior["files"].get(name) if prior else None
+    new = pending["files"].get(name) if pending else None
+    path = tx_path(root, folder, name)
+    if path.exists():
+        actual = sha256(read_bounded(path))
+        if actual not in {old, new}:
+            raise ValidationError(f"Previously rendered output was changed manually or is unowned: {name}")
+    elif old and (not pending or new):
+        raise ValidationError(f"Previously rendered output is missing: {name}")
+    temp = tx_path(root, folder, name + ".tmp-v4")
+    if temp.exists() and (not new or sha256(read_bounded(temp)) != new):
+        raise ValidationError(f"Unowned temporary render output preserved: {name}")
+    return path
 
-    prior_path = output_path("render.json")
-    prior = render_record(prior_path)
-    plan_path = output_path("render-pending.json")
-    pending = render_record(plan_path) or render_record(output_path("render-pending.json.tmp-v4"))
+
+def render_history(root: Path, folder: Path, intent_hash: str) -> tuple[dict | None, dict | None]:
+    prior = render_record(root, folder, "render.json")
+    plan = render_record(root, folder, "render-pending.json")
+    temp = render_record(root, folder, "render-pending.json.tmp-v4")
+    if plan and temp:
+        raise ValidationError("Conflicting pending render records")
+    pending = plan or temp
     if pending and pending["intent_sha256"] != intent_hash:
         raise ValidationError("Interrupted render requires its original intent")
-    if prior is not None:
-        for relative, expected in prior["files"].items():
-            path = output_path(relative)
-            actual = sha256(path.read_bytes()) if path.is_file() else None
-            if actual != expected and (not pending or actual != pending["files"].get(relative)):
-                raise ValidationError("Previously rendered output was changed manually")
-        if prior["intent_sha256"] == intent_hash and not pending:
-            return {"status": "rendered", "transaction": transaction_id, "files": prior["files"],
-                    "idempotent": True}
+    temp_receipt = tx_path(root, folder, "render.json.tmp-v4")
+    if temp_receipt.exists() and (not plan or read_bounded(temp_receipt, 64 * 1024) != compact_json(plan)):
+        raise ValidationError("Unowned temporary render manifest preserved")
+    if prior:
+        for name in prior["files"]:
+            check_output(root, folder, name, prior, plan)
+        # A manifest alone cannot authorize deleting a character outside the
+        # original proposal. The proposal is replaced only after stale removal.
+        raw = read_bounded(tx_path(root, folder, "proposal.json"), 1024 * 1024)
+        if sha256(raw) == prior["files"]["proposal.json"]:
+            targets = load_json(raw, "proposal.json").get("targets")
+            expected = ["SAVE.md"] + sorted(name[4:] for name in prior["files"]
+                                             if name.startswith("new/characters/"))
+            if targets != expected:
+                raise ValidationError("Prior render outputs do not match the transaction proposal")
+        elif not plan or any(tx_path(root, folder, name).exists()
+                             for name in prior["files"].keys() - plan["files"].keys()):
+            raise ValidationError("Cannot establish ownership of stale render outputs")
+    return prior, pending
 
-    baseline_save = read_existing(root, "SAVE.md")
-    baseline_campaign = read_existing(root, "CAMPAIGN.md")
-    assert baseline_save is not None and baseline_campaign is not None
-    stage = field(_sections(baseline_save.decode("utf-8"), "Save", SAVE_SECTIONS, "SAVE.md")["Metadata"],
-                  "Workflow stage", "SAVE.md")
-    baseline = validate(root, turn=stage in {"playable", "playing"}, check_transactions=False)
-    if (baseline["configuration_revision"] != intent["expected_configuration_revision"] or
-            baseline["save_revision"] != intent["expected_save_revision"]):
-        raise ValidationError("FAIL: stale context")
-    record = recorded_rolls(root, folder)
-    if record and (record["configuration_revision"] != intent["expected_configuration_revision"] or
-                   record["save_revision"] != intent["expected_save_revision"]):
-        raise ValidationError("Durable rolls were recorded against another context")
+
+def persist_render(root: Path, folder: Path, outputs: dict[str, bytes], manifest: dict,
+                   prior: dict | None, pending: dict | None) -> None:
+    if pending and manifest != pending:
+        raise ValidationError("Interrupted render no longer produces identical bytes")
+    plan_path = tx_path(root, folder, "render-pending.json")
+    recorded = pending if plan_path.exists() else None
+    stale = prior["files"].keys() - outputs.keys() if prior else set()
+    # Check every old and new destination before changing any of them.
+    for name in stale | outputs.keys():
+        check_output(root, folder, name, prior, recorded)
+    encoded = compact_json(manifest)
+    if not recorded:
+        write_durable(plan_path, encoded, resume=bool(pending))
+    for name in sorted(stale):
+        path = check_output(root, folder, name, prior, recorded)
+        if path.exists():
+            path.unlink()
+    for name, data in outputs.items():
+        path = check_output(root, folder, name, prior, recorded)
+        write_durable(path, data, resume=bool(recorded))
+    write_durable(tx_path(root, folder, "render.json"), encoded, resume=bool(recorded))
+    plan_path = tx_path(root, folder, "render-pending.json")
+    if read_bounded(plan_path, 64 * 1024) != encoded:
+        raise ValidationError("Pending render changed during write")
+    plan_path.unlink()
+
+
+def apply_inventory_mechanic(transaction_id: str, mechanic: dict, rolls: list[dict], save_text: str,
+                             characters: dict[str, str], truths: dict, effects: list[dict],
+                             new_items: dict) -> tuple[str, set[str], str | None]:
+    kind = mechanic["type"]
+    changed: set[str] = set()
+    transition_text = None
+    if kind == "inventory-change":
+        operations = [validate_inventory_operation(operation) for operation in mechanic.get("operations", [])]
+        changed |= apply_inventory_operations(transaction_id, operations, characters, truths, new_items)
+        for item_id in {op["item"] for op in operations if op["op"] in {"transfer-in", "acquire"}}:
+            if item_id in truths:
+                changed |= refresh_curse_statuses(characters, item_id, truths[item_id], effects)
+    elif kind == "item-effect":
+        operations = [validate_inventory_operation(operation) for operation in mechanic.get("inventory_operations", [])]
+        changed |= apply_inventory_operations(transaction_id, operations, characters, truths, new_items)
+        truth = truths.get(mechanic.get("item"))
+        if truth is None or mechanic.get("effect") not in truth["effects"]:
+            raise ValidationError("Item effect references unknown truth/effect")
+        effect = truth["effects"][mechanic["effect"]]
+        roll_id = "none" if mechanic["mode"] == "automatic" else rolls[0]["id"]
+        effects.append(expected_effect_event(transaction_id, "trigger", mechanic["actor"], mechanic["item"],
+                                              mechanic["effect"], mechanic["trigger"], mechanic["outcome"],
+                                              mechanic["resolution"], roll_id))
+        if effect["activates_curse"] and item_curse_status(mechanic["item"], mechanic["actor"], truth, effects[:-1]) == "latent":
+            effects.append(expected_effect_event(transaction_id, "activate", mechanic["actor"], mechanic["item"],
+                                                  mechanic["effect"], mechanic["trigger"], "active",
+                                                  mechanic["resolution"], roll_id))
+        save_text = update_dm_state(save_text, effects=effects)
+        changed |= refresh_curse_statuses(characters, mechanic["item"], truth, effects)
+        transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; item-effect={mechanic['effect']}; "
+                           f"trigger={mechanic['trigger']}; outcome={mechanic['outcome']}; visibility=dm" +
+                           (f"; resolution={mechanic['resolution']}; roll={roll_id}" if mechanic["mode"] == "save" else ""))
+    return save_text, changed, transition_text
+
+
+def remove_curse(transaction_id: str, mechanic: dict, rolls: list[dict], save_text: str,
+                 characters: dict[str, str], truths: dict, effects: list[dict]) -> tuple[str, set[str], str]:
+    changed: set[str] = set()
+    truth = truths.get(mechanic.get("item"))
+    if truth is None:
+        raise ValidationError("Curse removal references unknown item")
+    roll_id = "none" if mechanic["mode"] == "automatic" else rolls[0]["id"]
+    resolution = "none" if mechanic["mode"] == "automatic" else mechanic["resolution"]
+    if mechanic["outcome"] == "success":
+        operation = "end" if truth["removal_scope"] == "actor" else "cleanse"
+        effects.append(expected_effect_event(transaction_id, operation, mechanic["actor"], mechanic["item"],
+                                              "curse", "rule", "ended" if operation == "end" else "removed",
+                                              resolution, roll_id))
+        save_text = update_dm_state(save_text, effects=effects)
+        changed |= refresh_curse_statuses(characters, mechanic["item"], truth, effects)
+    changed.add(mechanic["actor"])
+    if mechanic["mode"] == "check":
+        transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; curse-removal={mechanic['outcome']}; "
+                           f"mode=check; resolution={resolution}; roll={roll_id}; paid-reroll=unavailable")
+    else:
+        transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; curse-removal=success; "
+                           f"mode=automatic; automatic={mechanic['approach']}")
+    return save_text, changed, transition_text
+
+
+def apply_reroll(root: Path, transaction_id: str, mechanic: dict, rolls: list[dict],
+                 save_text: str, characters: dict[str, str]) -> tuple[str, set[str], str]:
+    actor, origin_id = mechanic["actor"], mechanic["origin_transaction"]
+    before_gp, current_gp, old_roll = precheck_reroll(root, origin_id, actor, mechanic["resolution"])
+    identification = mechanic["type"] == "item-identification-reroll"
+    delta = 0 if identification else mechanic["new_outcome_gp_effect"]
+    characters[actor] = append_currency(characters[actor], actor, [
+        (transaction_id, "origin-reversal", before_gp - current_gp),
+        (transaction_id, "reroll-fee", -10),
+        (transaction_id, "reroll-outcome", delta),
+    ], before_gp - 10 + delta)
+    if identification:
+        origin = prepared_manifest(root, transaction_folder(root, origin_id))
+        original = origin["proposal"].get("mechanic")
+        if (not isinstance(original, dict) or original.get("type") != "item-identification" or
+                original.get("mode") != "check" or original.get("outcome") != "failure" or
+                not {"approach", "check", "modifier", "dc"} <= original.keys()):
+            raise ValidationError("Identification reroll needs a failed identification check")
+        return apply_identification(transaction_id, mechanic, rolls, save_text, characters,
+                                    reroll_of=origin_id, origin_mechanic={**original, "_old_roll": old_roll})
+    transition = (f"origin-tx={origin_id}; resolution={mechanic['resolution']}; "
+                  f"old-roll={old_roll}; roll={rolls[0]['id']}; paid-reroll=used; reroll-cost=10 GP")
+    return save_text, {actor}, transition
+
+
+def apply_mechanic(root: Path, transaction_id: str, mechanic: dict | None, rolls: list[dict],
+                   save_text: str, characters: dict[str, str], truths: dict, effects: list[dict],
+                   new_items: dict, close_stage: str | None) -> tuple[str, set[str], str | None]:
+    if close_stage is not None and (mechanic or {}).get("type") != "adventure-close":
+        raise ValidationError("workflow-stage-set requires adventure-close")
+    if mechanic is None:
+        return save_text, set(), None
+    kind = mechanic["type"]
+    if "actor" in mechanic and mechanic["actor"] not in characters:
+        raise ValidationError("Unknown mechanic actor")
+    if not rolls and (kind in {"paid-reroll", "item-identification-reroll"} or
+                      mechanic.get("mode") in {"check", "save"}):
+        raise ValidationError("This mechanic requires a recorded roll")
+    if kind in {"inventory-change", "item-effect"}:
+        return apply_inventory_mechanic(transaction_id, mechanic, rolls, save_text, characters,
+                                        truths, effects, new_items)
+    if kind == "item-identification":
+        return apply_identification(transaction_id, mechanic, rolls, save_text, characters)
+    if kind in {"item-identification-reroll", "paid-reroll"}:
+        return apply_reroll(root, transaction_id, mechanic, rolls, save_text, characters)
+    if kind == "item-curse-removal":
+        return remove_curse(transaction_id, mechanic, rolls, save_text, characters, truths, effects)
+    if kind == "adventure-close":
+        meta = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")["Metadata"]
+        if field(meta, "Active adventure", "SAVE.md") != mechanic["adventure_id"]:
+            raise ValidationError("Only the active adventure may be closed")
+        return apply_adventure_close(transaction_id, mechanic, save_text, characters, root, close_stage)
+    raise ValidationError("Renderer does not support this mechanic")
+
+
+def build_candidate(root: Path, folder: Path, intent: dict, save_text: str, stage: str,
+                    record: dict | None, rendered_at: str) -> tuple[dict[str, bytes], dict]:
+    transaction_id = folder.name
     rolls = record["rolls"] if record else []
-    rendered_at = pending["rendered_at"] if pending else datetime.now(timezone.utc).isoformat(timespec="seconds")
-    save_text = baseline_save.decode("utf-8")
     characters = {
         actor: read_existing(root, f"characters/{actor}.md").decode("utf-8")
         for actor in roster_ids(save_text)
@@ -894,110 +1064,21 @@ def render(root: Path, transaction_id: str) -> dict[str, object]:
         save_text = update_dm_state(save_text, truths=truths)
 
     mechanic = intent.get("mechanic")
-    changed: set[str] = set()
-    transition_text: str | None = None
-    save_text, mutation_changes, close_stage = apply_mutations(save_text, characters, intent["mutations"])
-    changed |= mutation_changes
-    if stage == "playable":
+    save_text, changed, close_stage = apply_mutations(save_text, characters, intent["mutations"])
+    status_action = pause_action(intent, field(save["Metadata"], "Campaign status", "SAVE.md"), stage, bool(rolls))
+    if stage == "playable" and not status_action:
         save_text = set_field(save_text, "Workflow stage", "playing", "SAVE.md")
-    if mechanic is not None:
-        kind = mechanic.get("type")
-        if not rolls and (kind in {"paid-reroll", "item-identification-reroll"} or
-                          mechanic.get("mode") in {"check", "save"}):
-            raise ValidationError("This mechanic requires a recorded roll")
-        if kind == "inventory-change":
-            operations = [validate_inventory_operation(operation) for operation in mechanic.get("operations", [])]
-            changed |= apply_inventory_operations(transaction_id, operations, characters, truths, new_items)
-            for item_id in {op["item"] for op in operations if op["op"] in {"transfer-in", "acquire"}}:
-                if item_id in truths:
-                    changed |= refresh_curse_statuses(characters, item_id, truths[item_id], effects)
-        elif kind == "item-effect":
-            operations = [validate_inventory_operation(operation) for operation in mechanic.get("inventory_operations", [])]
-            changed |= apply_inventory_operations(transaction_id, operations, characters, truths, new_items)
-            truth = truths.get(mechanic.get("item"))
-            if truth is None or mechanic.get("effect") not in truth["effects"]:
-                raise ValidationError("Item effect references unknown truth/effect")
-            effect = truth["effects"][mechanic["effect"]]
-            roll_id = "none" if mechanic["mode"] == "automatic" else rolls[0]["id"]
-            effects.append(expected_effect_event(transaction_id, "trigger", mechanic["actor"], mechanic["item"],
-                                                  mechanic["effect"], mechanic["trigger"], mechanic["outcome"],
-                                                  mechanic["resolution"], roll_id))
-            if effect["activates_curse"] and item_curse_status(mechanic["item"], mechanic["actor"], truth, effects[:-1]) == "latent":
-                effects.append(expected_effect_event(transaction_id, "activate", mechanic["actor"], mechanic["item"],
-                                                      mechanic["effect"], mechanic["trigger"], "active",
-                                                      mechanic["resolution"], roll_id))
-            save_text = update_dm_state(save_text, effects=effects)
-            changed |= refresh_curse_statuses(characters, mechanic["item"], truth, effects)
-            transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; item-effect={mechanic['effect']}; "
-                               f"trigger={mechanic['trigger']}; outcome={mechanic['outcome']}; visibility=dm" +
-                               (f"; resolution={mechanic['resolution']}; roll={roll_id}" if mechanic["mode"] == "save" else ""))
-        elif kind == "item-identification":
-            save_text, owners, transition_text = apply_identification(transaction_id, mechanic, rolls, save_text, characters)
-            changed |= owners
-        elif kind == "item-identification-reroll":
-            origin = transaction_folder(root, mechanic["origin_transaction"])
-            origin_manifest = prepared_manifest(root, origin)
-            origin_mechanic = dict(origin_manifest["proposal"]["mechanic"])
-            origin_mechanic["_old_roll"] = origin_manifest["proposal"]["rolls"][0]["id"]
-            before_gp, _current_gp, _old_roll = precheck_reroll(root, mechanic["origin_transaction"],
-                                                                mechanic["actor"], mechanic["resolution"])
-            actor = mechanic["actor"]
-            characters[actor] = append_currency(characters[actor], actor, [
-                (transaction_id, "origin-reversal", before_gp - _current_gp),
-                (transaction_id, "reroll-fee", -10),
-                (transaction_id, "reroll-outcome", 0),
-            ], before_gp - 10)
-            save_text, owners, transition_text = apply_identification(
-                transaction_id, mechanic, rolls, save_text, characters,
-                reroll_of=mechanic["origin_transaction"], origin_mechanic=origin_mechanic)
-            changed |= owners | {actor}
-        elif kind == "item-curse-removal":
-            truth = truths.get(mechanic.get("item"))
-            if truth is None:
-                raise ValidationError("Curse removal references unknown item")
-            roll_id = "none" if mechanic["mode"] == "automatic" else rolls[0]["id"]
-            resolution = "none" if mechanic["mode"] == "automatic" else mechanic["resolution"]
-            if mechanic["outcome"] == "success":
-                operation = "end" if truth["removal_scope"] == "actor" else "cleanse"
-                effects.append(expected_effect_event(transaction_id, operation, mechanic["actor"], mechanic["item"],
-                                                      "curse", "rule", "ended" if operation == "end" else "removed",
-                                                      resolution, roll_id))
-                save_text = update_dm_state(save_text, effects=effects)
-                changed |= refresh_curse_statuses(characters, mechanic["item"], truth, effects)
-            changed.add(mechanic["actor"])
-            if mechanic["mode"] == "check":
-                transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; curse-removal={mechanic['outcome']}; "
-                                   f"mode=check; resolution={resolution}; roll={roll_id}; paid-reroll=unavailable")
-            else:
-                transition_text = (f"actor={mechanic['actor']}; item={mechanic['item']}; curse-removal=success; "
-                                   f"mode=automatic; automatic={mechanic['approach']}")
-        elif kind == "paid-reroll":
-            actor = mechanic["actor"]
-            before_gp, current_gp, old_roll = precheck_reroll(root, mechanic["origin_transaction"], actor,
-                                                              mechanic["resolution"])
-            delta = int(mechanic["new_outcome_gp_effect"])
-            characters[actor] = append_currency(characters[actor], actor, [
-                (transaction_id, "origin-reversal", before_gp - current_gp),
-                (transaction_id, "reroll-fee", -10),
-                (transaction_id, "reroll-outcome", delta),
-            ], before_gp - 10 + delta)
-            changed.add(actor)
-            transition_text = (f"origin-tx={mechanic['origin_transaction']}; resolution={mechanic['resolution']}; "
-                               f"old-roll={old_roll}; roll={rolls[0]['id']}; paid-reroll=used; reroll-cost=10 GP")
-        elif kind == "adventure-close":
-            save_text, rewarded, transition_text = apply_adventure_close(
-                transaction_id, mechanic, save_text, characters, root, close_stage)
-            changed |= rewarded
-        else:
-            raise ValidationError("Renderer does not support this mechanic")
-    elif close_stage is not None:
-        raise ValidationError("workflow-stage-set requires adventure-close")
+    save_text, affected, transition_text = apply_mechanic(
+        root, transaction_id, mechanic, rolls, save_text, characters, truths, effects, new_items, close_stage)
+    changed |= affected
 
+    if status_action:
+        transition_text = "kind=" + status_action
     if transition_text is None:
         transition_text = generic_transition(intent["transition"])
     if record:
         transition_text = audited_transition(transition_text, record, transaction_id)
-    save_text = set_field(save_text, "Save revision", int(baseline["save_revision"]) + 1, "SAVE.md")
+    save_text = set_field(save_text, "Save revision", intent["expected_save_revision"] + 1, "SAVE.md")
     save_text = set_field(save_text, "Updated at", rendered_at, "SAVE.md")
     save_text = set_field(save_text, "Last transition", transition_text, "SAVE.md")
 
@@ -1043,26 +1124,44 @@ def render(root: Path, transaction_id: str) -> dict[str, object]:
         if not set(new_items) <= added or not set(new_truths) <= set(new_items):
             raise ValidationError("New item definitions must belong to this acquisition")
     check_mechanic(root, folder, proposal, overlays)
+    return overlays, proposal
+
+
+def render(root: Path, transaction_id: str) -> dict[str, object]:
+    folder = transaction_folder(root, transaction_id)
+    if read_status(root, folder) not in {None, "rolled"}:
+        raise ValidationError("Renderer may only update an open or rolled transaction")
+    intent, intent_raw = load_intent(root, folder)
+    intent_hash = sha256(intent_raw)
+    prior, pending = render_history(root, folder, intent_hash)
+    baseline_save = read_existing(root, "SAVE.md")
+    if baseline_save is None:
+        raise ValidationError("Current SAVE.md is missing")
+    stage = field(_sections(baseline_save.decode("utf-8"), "Save", SAVE_SECTIONS, "SAVE.md")["Metadata"],
+                  "Workflow stage", "SAVE.md")
+    baseline = validate(root, turn=stage in {"playable", "playing"}, check_transactions=False)
+    if (baseline["configuration_revision"] != intent["expected_configuration_revision"] or
+            baseline["save_revision"] != intent["expected_save_revision"]):
+        raise ValidationError("FAIL: stale context")
+    record = recorded_rolls(root, folder)
+    pause_action(intent, baseline["campaign_status"], stage, bool(record))
+    if record and (record["configuration_revision"] != intent["expected_configuration_revision"] or
+                   record["save_revision"] != intent["expected_save_revision"]):
+        raise ValidationError("Durable rolls were recorded against another context")
+    if prior and prior["intent_sha256"] == intent_hash and not pending:
+        return {"status": "rendered", "transaction": transaction_id, "files": prior["files"],
+                "idempotent": True}
+    rendered_at = pending["rendered_at"] if pending else datetime.now(timezone.utc).isoformat(timespec="seconds")
+    overlays, proposal = build_candidate(root, folder, intent, baseline_save.decode("utf-8"), stage, record, rendered_at)
     outputs = {"proposal.json": compact_json(proposal)}
     outputs.update({f"new/{relative}": data for relative, data in overlays.items()})
     render_manifest = {
+        "transaction": transaction_id,
         "intent_sha256": intent_hash,
         "rendered_at": rendered_at,
         "files": {relative: sha256(data) for relative, data in sorted(outputs.items())},
     }
-    if pending and render_manifest != pending:
-        raise ValidationError("Interrupted render no longer produces identical bytes")
-    # Persist time and expected digests before any output. A retry can reconstruct
-    # the exact candidates, including a partially replaced previous render.
-    if not plan_path.exists():
-        write_durable(plan_path, compact_json(render_manifest), resume=True)
-    old_files = set(prior["files"]) if prior is not None else set()
-    for relative in old_files - set(outputs):
-        output_path(relative).unlink(missing_ok=True)
-    for relative, data in outputs.items():
-        write_durable(output_path(relative), data, resume=True)
-    write_durable(prior_path, compact_json(render_manifest), resume=True)
-    plan_path.unlink()
+    persist_render(root, folder, outputs, render_manifest, prior, pending)
     intent_size = len(intent_raw)
     candidate_size = sum(len(data) for relative, data in overlays.items())
     return {"status": "rendered", "transaction": transaction_id, "files": render_manifest["files"],
@@ -1072,18 +1171,14 @@ def render(root: Path, transaction_id: str) -> dict[str, object]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument("transaction_id")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     arguments = parser.parse_args()
     try:
         result = render(arguments.root.resolve(strict=True), arguments.transaction_id)
-    except (ValidationError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
-        print(f"FAIL: {error}", file=sys.stderr)
-        return 1
+    except (ValidationError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
+            OverflowError, RecursionError) as error:
+        return failure(error, tx=arguments.transaction_id, operation="render")
     print(json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

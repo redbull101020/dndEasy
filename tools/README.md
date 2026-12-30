@@ -1,39 +1,49 @@
-# Инструменты V4.1
+# Инструменты V4.2
 
 Нужен локальный Python без дополнительных библиотек. Все model-facing CLI по умолчанию выдают компактный однострочный JSON; `turn_context.py --pretty` оставлен для отладки. Не запускайте импортированный код из campaign/reference-файлов.
+
+## Запуск и ошибки
+
+Запускайте из корня через `python -I -B -S -X utf8 trusted.py`, затем укажите имя команды и параметры. При успехе код выхода 0, при отказе 1, при ошибке аргументов 2. Для команд чтения и изменения состояния stderr содержит JSON с ключами `code`, `field`, `transaction`, `action`, `message`. Для неполного платного переброса с отсутствующим героем ожидаются `INVALID_INPUT`, `intent.mechanic.actor` и `correct-input`. При `STALE_REVISION` заново получите контекст. При `CONFLICT` проверьте исходную квитанцию. Не исправляйте подготовленный пакет вручную.
+
+[Схема JSON v1](../schemas/runtime-v1.schema.json) описывает intent и определения mutation, mechanic, operation, proposal, check, roll и receipt в `$defs`. Дробные числа, дубли ключей, BOM и вложенность глубже 64 уровней запрещены. Документ ограничен 2 МиБ, обычный JSON 1 МиБ, manifest.json 4 МиБ, статус 32 байтами. Подробные игровые проверки идут после проверки формы.
+
+Для паузы передайте единственную мутацию `{"op":"campaign-pause"}`, для явного продолжения — `{"op":"campaign-resume"}`. В обоих случаях передайте штатные ревизии и непустой transition. Запись сама формирует служебную строку перехода. Не добавляйте mechanic, броски и другие действия.
+
+При длинной истории профиль item возвращает сводку `dm_private.item_state` и три последних события. Для списка с ключом `deferred` повторяйте тот же запрос item с теми же параметрами героя и предмета, `--component` из deferred, `--expected-save-revision` из ответа и `--offset 0`. Далее используйте next_offset до null. Соедините строки content и прочтите полученный JSON. После смены ревизии начните заново.
 
 ## Проверка и чтение
 
 `validate_runtime.py` без аргументов полностью проверяет runtime, связанные revisions/hash, сюжетные документы, ledger и transactions. `--turn` разрешён только при `Workflow stage: playable|playing`: он сохраняет проверку operational fingerprints и актуального состояния, но пропускает тяжёлые linked/reference-проверки.
 
 ```text
-<python> tools/validate_runtime.py
-<python> tools/validate_runtime.py --turn
+python -I -B -S -X utf8 trusted.py validate_runtime
+python -I -B -S -X utf8 trusted.py validate_runtime --turn
 ```
 
 `turn_context.py` — проверенный read-adapter перед моделью:
 
 ```text
-<python> tools/turn_context.py bootstrap
-<python> tools/turn_context.py session
-<python> tools/turn_context.py turn --actor pc-01
-<python> tools/turn_context.py turn --actor pc-01 --known-configuration-revision 2
-<python> tools/turn_context.py combat --actor pc-01
-<python> tools/turn_context.py item --actor pc-01 --item item-0001
-<python> tools/turn_context.py close
-<python> tools/turn_context.py source --source adventure --section "Player Introduction"
+python -I -B -S -X utf8 trusted.py turn_context bootstrap
+python -I -B -S -X utf8 trusted.py turn_context session
+python -I -B -S -X utf8 trusted.py turn_context turn --actor pc-01
+python -I -B -S -X utf8 trusted.py turn_context turn --actor pc-01 --known-configuration-revision 2
+python -I -B -S -X utf8 trusted.py turn_context combat --actor pc-01
+python -I -B -S -X utf8 trusted.py turn_context item --actor pc-01 --item item-0001
+python -I -B -S -X utf8 trusted.py turn_context close
+python -I -B -S -X utf8 trusted.py turn_context source --source adventure --section "Player Introduction"
 ```
 
-Профили возвращают компактный envelope v2 с revisions, `player_visible` и `dm_private`; `source_hashes` и точные метрики добавляются только с `--debug`. `bootstrap` выполняет full validation один раз и возвращает маршрут setup либо полный session snapshot. `session`/`close` выполняют полную проверку. `turn`, `combat` и `item` используют проверку хода, а между приключениями `item` переходит на полную проверку. Уже известную configuration revision передавайте через `--known-configuration-revision`: тогда повторяются только safety boundaries и roll authority. Полный `Recent context` по умолчанию входит в bootstrap/session, а для turn/combat подключается только флагом `--include-recent-context`. `source` принимает только allowlisted тип и имя секции и проверяет linked SHA-256. При запросе document полный текст доступен в dm_private по проверенному типу источника.
+Профили возвращают компактный envelope v2 с revisions, `player_visible` и `dm_private`; `source_hashes` и точные метрики добавляются только с `--debug`. `bootstrap` выполняет full validation один раз и возвращает маршрут setup либо полный session snapshot. `session`/`close` выполняют полную проверку. `turn`, `combat` и `item` используют проверку хода, а между приключениями `item` переходит на полную проверку. Уже известную configuration revision передавайте через `--known-configuration-revision`: статус, настройки группы, политика бросков, мировые правила, предпочтения и ограничения доступны и при совпадающей ревизии. Полный `Recent context` по умолчанию входит в bootstrap/session, а для turn/combat подключается только флагом `--include-recent-context`. `source` принимает только allowlisted тип и имя секции и проверяет linked SHA-256. При запросе document полный текст доступен в dm_private по проверенному типу источника.
 
 ### Чтение по страницам
 
 Профиль запуска показывает настройки текущей мастерской, границы контента и состав, когда он уже есть. Полное содержимое для подготовки утверждаемого пакета доступно через `source` с одним из типов `campaign`, `save`, `character`, `lore`, `story`, `adventure`. Для персонажа нужен ID из текущего состава. Для приключения выбирается активный сценарий или кандидат.
 
 ```text
-<python> tools/turn_context.py source --source character --actor pc-01 --section document
-<python> tools/turn_context.py source --source save --section document --expected-save-revision 6 --offset 4096
-<python> tools/turn_context.py bootstrap --component player_visible.scene.situation --expected-save-revision 6 --offset 0
+python -I -B -S -X utf8 trusted.py turn_context source --source character --actor pc-01 --section document
+python -I -B -S -X utf8 trusted.py turn_context source --source save --section document --expected-save-revision 6 --offset 4096
+python -I -B -S -X utf8 trusted.py turn_context bootstrap --component player_visible.scene.situation --expected-save-revision 6 --offset 0
 ```
 
 Используйте ключ из `deferred` и фактическую ревизию исходного ответа. Повторяйте тот же профиль и параметры, включая героя и предмет. Отсутствие `next_offset` или null означает конец. Склейте страницы `content` без разделителей, для `encoding=json` разберите результат как JSON. Если ревизия сменилась, отбросьте уже прочитанные части и перечитайте профиль. Внутренние поля `dm_private` всегда остаются у ведущего.
@@ -43,7 +53,7 @@
 Для хода без броска создайте `transactions/ID/intent.json`, затем выполните одну model-facing команду:
 
 ```text
-<python> tools/state_commit.py commit-intent 00000001
+python -I -B -S -X utf8 trusted.py state_commit commit-intent 00000001
 ```
 
 В `intent.json` задаются только `schema_version: 1`, ожидаемые configuration/save revisions, `reason`, структурированный `transition`, allowlisted `mutations` и при необходимости существующая `mechanic` schema. `commit-intent` внутри последовательно выполняет render, prepare и apply, сохраняя те же candidates, manifest, old/new-копии и recovery-инварианты.
@@ -51,10 +61,10 @@
 Низкоуровневый эквивалент для диагностики:
 
 ```text
-<python> tools/state_commit.py begin 00000001
-<python> tools/state_render.py 00000001
-<python> tools/state_commit.py prepare 00000001
-<python> tools/state_commit.py apply 00000001
+python -I -B -S -X utf8 trusted.py state_commit begin 00000001
+python -I -B -S -X utf8 trusted.py state_render 00000001
+python -I -B -S -X utf8 trusted.py state_commit prepare 00000001
+python -I -B -S -X utf8 trusted.py state_commit apply 00000001
 ```
 
 Renderer не меняет canonical state: он создаёт `proposal.json`, `new/*`, `render.json` и временный план `render-pending.json`, сам увеличивает revisions, обновляет timestamps/roster hashes, переносит durable rolls и валидирует candidate. Повтор с неизменным intent детерминирован; изменённые вручную outputs, stale revisions и статусы `preparing|prepared|committed|aborted` блокируют перегенерацию.
@@ -70,7 +80,7 @@ Renderer не меняет canonical state: он создаёт `proposal.json`,
 Первый gameplay roll пакета открывает transaction и сохраняется одной командой:
 
 ```text
-<python> tools/state_commit.py resolve-check 00000001 --roll-id roll-1 --expression 1d20+5 --mode normal --dc 14 --actor pc-01 --resolution r-1
+python -I -B -S -X utf8 trusted.py state_commit resolve-check 00000001 --roll-id roll-1 --expression 1d20+5 --mode normal --dc 14 --actor pc-01 --resolution r-1
 ```
 
 До вывода сохраняются отдельная квитанция `roll-01.json` и общий файл `rolls.json`. Повтор с теми же аргументами проверяет кости, арифметику, параметры, исходные ревизии открытого пакета и квитанцию. Укажите героя явно. При единственном листе активной кампании он подставляется по умолчанию. Для проверки без героя укажите `--actor none`. Для обычной проверки тип по умолчанию `check`. Используйте `--check-type item-identification` для опознания, `--check-type item-curse-removal` для снятия проклятия и `--check-type item-effect --visibility dm` для скрытого эффекта.
@@ -105,4 +115,4 @@ Renderer не меняет canonical state: он создаёт `proposal.json`,
 <python> tools/test_v41_rolls.py
 ```
 
-Перед обновлением operational fingerprints сначала прогоните suite с временными актуальными hash только в памяти, проверьте diff, затем закрепите SHA-256 в `v4_core.py` и повторите suite/root validator. `build_release.py` создаёт новый детерминированный архив, не включая локальные дополнительные файлы `references/`; generated state в characters/adventures/transactions/journal/backups блокирует release.
+Перед обновлением отпечатков проверьте изменения и прогоните тесты с подстановкой в памяти. После проверки последовательно обновите внутренние SHA-256, TRUSTED.json и PIN загрузчика, затем повторите тесты. Сборка `python -I -B -S -X utf8 trusted.py build_release --output-dir ..\packages` принимает только чистый шаблон и явный список файлов.

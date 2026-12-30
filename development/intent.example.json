@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "reason": "Тестовый переход",
+  "expected_configuration_revision": 2,
+  "expected_save_revision": 5,
+  "transition": {"kind": "ordinary"},
+  "mutations": [{"op": "scene-set", "scene": "start", "field": "Location", "value": "Мост"}]
+}

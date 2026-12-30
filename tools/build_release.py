@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-import argparse
+if __name__ == "__main__":
+    # Compatibility entry. The supported command starts trusted.py directly.
+    import subprocess
+    import sys
+    from pathlib import Path
+    raise SystemExit(subprocess.call([sys.executable, "-I", "-B", "-S", "-X", "utf8",
+                                    str(Path(__file__).resolve().parents[1] / "trusted.py"),
+                                    "build_release", *sys.argv[1:]]))
+
 import hashlib
 import os
 import re
@@ -11,10 +19,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from v4_core import validate
+from v4_core import _safe_path, validate
 
 
-ARCHIVE_NAME = "GPT-DND-Runtime-v4.1-2026-12-30.zip"
+ARCHIVE_NAME = "GPT-DND-Runtime-v4.2-2026-12-30.zip"
 CHECKSUM_NAME = ARCHIVE_NAME.removesuffix(".zip") + ".sha256"
 ZIP_TIMESTAMP = (2026, 12, 30, 0, 0, 0)
 
@@ -33,6 +41,10 @@ ROOT_FILES = (
     "SECURITY.md",
     "SETUP_GUIDE.md",
     "TOKEN_METRICS.md",
+    "SNAPSHOTS.md",
+    "trusted.py",
+    "TRUSTED.json",
+    "schemas/runtime-v1.schema.json",
 )
 RUNTIME_READMES = tuple(f"{name}/README.md" for name in (
     "adventures", "backups", "characters", "journal", "references", "transactions",
@@ -50,6 +62,20 @@ WORKSHOP_FILES = tuple(f"workshops/{name}" for name in (
 TOOL_FILES = tuple(f"tools/{name}" for name in (
     "README.md",
     "build_release.py",
+    "cli_errors.py",
+    "protocol.py",
+    "runtime_model.py",
+    "snapshot.py",
+    "transaction_checks.py",
+    "transaction_rules.py",
+    "transaction_store.py",
+    "test_v42_context.py",
+    "test_v42_performance.py",
+    "test_v42_protocol.py",
+    "test_v42_render.py",
+    "test_v42_snapshot.py",
+    "test_v42_store.py",
+    "test_v42_trust.py",
     "dice.py",
     "state_commit.py",
     "state_render.py",
@@ -93,15 +119,16 @@ def audit_sources(root: Path) -> None:
     if len(expected) != len(PACKAGE_FILES):
         raise RuntimeError("Release allowlist contains duplicates")
     for relative in PACKAGE_FILES:
-        path = root / relative
+        path = _safe_path(root, relative)
         if not path.is_file() or path.is_symlink():
             raise RuntimeError(f"Missing or unsafe release file: {relative}")
         resolved = path.resolve(strict=True)
         if root != resolved and root not in resolved.parents:
             raise RuntimeError(f"Release file escapes root: {relative}")
-        if path.suffix not in {".md", ".py"}:
-            continue
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+        if b"\r" in data or data.startswith(b"\xef\xbb\xbf"):
+            raise RuntimeError(f"Release files require UTF-8 without BOM and LF: {relative}")
+        text = data.decode("utf-8")
         for forbidden in ("v" + "3_core", ".tmp-v" + "3", "RuntimeV" + "3", "Format version: " + "3"):
             if forbidden in text:
                 raise RuntimeError(f"Stale implementation token in {relative}: {forbidden}")
@@ -138,8 +165,9 @@ def verify_archive(path: Path) -> None:
 
 def create_release(root: Path, output_dir: Path) -> tuple[Path, Path]:
     root = root.resolve(strict=True)
-    if validate(root)["status"] != "PASS":
-        raise RuntimeError("Root validator did not pass")
+    state = validate(root)
+    if state["status"] != "PASS" or state["workflow_stage"] != "new":
+        raise RuntimeError("A validated, pristine template is required")
     audit_sources(root)
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_target = output_dir / ARCHIVE_NAME
@@ -170,7 +198,8 @@ def create_release(root: Path, output_dir: Path) -> tuple[Path, Path]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    from cli_errors import Parser
+    parser = Parser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--output-dir", type=Path)
     arguments = parser.parse_args()
@@ -180,7 +209,3 @@ def main() -> int:
     print(f"sha256={sha256(archive)}")
     print(f"checksum={checksum}")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
