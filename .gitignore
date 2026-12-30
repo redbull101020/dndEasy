@@ -1,22 +1,44 @@
-﻿################################################################################
-# Данный GITIGNORE-файл был автоматически создан Microsoft(R) Visual Studio.
-################################################################################
-
-/.vs
-
-# Virtual environments
-.venv/
-
-# Python cache
+# Only clean template sources belong to this repository.
+/*
+!/.gitignore
+!/.gitattributes
+!/.editorconfig
+!/.github/
+!/*.md
+!/*.py
+!/TRUSTED.json
+!/workshops/
+!/schemas/
+!/development/
+!/tools/
+!/adventures/
+!/characters/
+!/references/
+!/transactions/
+!/journal/
+!/backups/
+/adventures/*
+/characters/*
+/references/*
+/transactions/*
+/journal/*
+/backups/*
+!/*/README.md
+/LORE.md
+/CAMPAIGN_STORY.md
+/CAMPAIGN.md
+/SAVE.md
+*.tmp-v4
 __pycache__/
+.hypothesis/
 *.py[cod]
+*.pdf
+*.zip
 
-# Packaging artifacts
+# IDE, virtual environments, packaging and local reviews
+/.vs
+.venv/
 *.egg-info/
-
-# Pytest cache
 .pytest_cache/
-
-# Review artefacts: diffs produced for out-of-band review. Never committed.
 *.patch
 *.diff

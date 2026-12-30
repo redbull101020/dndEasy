@@ -2,7 +2,7 @@
 
 ## Metadata
 
-- Format version: 3
+- Format version: 4
 - Campaign ID: not-set
 - Configuration revision: 0
 - Updated at: not-set
@@ -58,6 +58,7 @@
 - Starting level: not-set
 - Ability score method: not-set
 - HP method: not-set
+- Player character HP bonus per level: 2
 - Starting equipment or gold: not-set
 - Allowed character sources: not-set
 - Feats: not-set

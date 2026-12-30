@@ -2,7 +2,7 @@
 
 ## Metadata
 
-- Format version: 3
+- Format version: 4
 - Campaign ID: not-set
 - Save revision: 0
 - Updated at: not-set
@@ -69,6 +69,14 @@ none
 none
 
 ## DM Private State
+
+### Item Truth Registry
+
+none
+
+### Item Effect Ledger
+
+none
 
 ### Secret Facts
 
