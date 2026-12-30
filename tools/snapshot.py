@@ -21,9 +21,10 @@ import tempfile
 from pathlib import Path
 
 from build_release import PACKAGE_FILES
+from state_commit import _verify_prepared_rolls
 from transaction_rules import recorded_rolls
-from transaction_store import (MANIFEST_LIMIT, iter_transaction_statuses, prepared_manifest,
-                               read_bounded, read_json, tx_path)
+from transaction_store import (ABORT_LIMIT, MANIFEST_LIMIT, iter_transaction_statuses, operation_status,
+                               prepared_manifest, read_bounded, read_json, tx_path)
 from turn_context import assert_bootstrap_available, campaign_sections
 from v4_core import BASE_DIRS, ValidationError, _safe_path, allowed_target, field, require, validate
 
@@ -93,7 +94,8 @@ def _files(root: Path, *, snapshot: bool, directory: str = ""):
         yield name, path
 
 
-def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None) -> dict[str, str]:
+def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
+               state: dict | None = None) -> dict[str, str]:
     hashes = {}
     for name, path in _files(root, snapshot=snapshot):
         raw = read_bounded(path, MANIFEST_LIMIT)
@@ -102,12 +104,20 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None) -> di
             _put(copy_to, name, raw)
     require({"CAMPAIGN.md", "SAVE.md"} <= hashes.keys(), "Missing campaign or save in snapshot")
     for folder, status in iter_transaction_statuses(root):
-        require(status in {"committed", "aborted"}, f"Unfinished transaction: {folder.name}")
-        record = recorded_rolls(root, folder)
+        require(status in {"committed", "aborted"} and operation_status(root, folder) == status,
+                f"Unfinished transaction: {folder.name}")
         if status == "committed":
             receipt = prepared_manifest(root, folder)
             prefix = f"transactions/{folder.name}/"
-            require(bool(record) == bool(receipt["roll_sha256"]), f"Missing roll evidence: {folder.name}")
+            _verify_prepared_rolls(root, folder, receipt)
+            if state is not None:
+                # Compare historical receipts with the validated campaign, never with
+                # an untrusted index. Earlier commits remain replayable after upgrades.
+                candidate = receipt["candidate"]
+                require(candidate["campaign_id"] == state["campaign_id"] and
+                        candidate["save_revision"] <= state["save_revision"] and
+                        candidate["configuration_revision"] <= state["configuration_revision"],
+                        f"Invalid transaction receipt: {folder.name}")
             if receipt.get("intent_sha256"):
                 require(hashes.get(prefix + "intent.json") == receipt["intent_sha256"],
                         f"Changed transaction intent: {folder.name}")
@@ -115,6 +125,12 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None) -> di
                 for version, expected in versions.items():
                     require(hashes.get(prefix + version + "/" + target) == expected,
                             f"Changed transaction copy: {folder.name}/{version}/{target}")
+        else:
+            record = recorded_rolls(root, folder)
+            cancellation = read_json(tx_path(root, folder, "abort.json"), ABORT_LIMIT)
+            require(not tx_path(root, folder, "manifest.json").exists() and
+                    cancellation["rolls"] == (record["rolls"] if record else []),
+                    f"Inconsistent cancellation record: {folder.name}")
     return hashes
 
 
@@ -127,7 +143,8 @@ def _state(root: Path) -> dict:
 
 def _verify(root: Path, state: dict, hashes: dict) -> None:
     index = read_json(_safe_path(root, INDEX), INDEX_LIMIT)
-    require(index == {"format": "campaign-snapshot-1", "state": state, "sha256": hashes},
+    require(index == {"format": "campaign-snapshot-1", "state": state, "sha256": hashes} and
+            all(type(index["state"][key]) is int for key in ("save_revision", "configuration_revision")),
             "Snapshot index, hashes or revisions do not match")
 
 
@@ -146,7 +163,7 @@ def create_snapshot(root: Path, destination: Path) -> dict:
         stage.mkdir()
         for directory in DATA_DIRS:
             (stage / directory).mkdir()
-        hashes = _inventory(root, snapshot=False, copy_to=stage)
+        hashes = _inventory(root, snapshot=False, copy_to=stage, state=state)
         index = {"format": "campaign-snapshot-1", "state": state, "sha256": hashes}
         encoded = json.dumps(index, sort_keys=True, ensure_ascii=False).encode("utf-8")
         require(len(encoded) <= INDEX_LIMIT, "Snapshot index exceeds 32 MiB")
@@ -181,7 +198,7 @@ def restore_snapshot(template: Path, snapshot: Path, destination: Path) -> dict:
                 _put(stage, relative, read_bounded(_safe_path(template, relative), 256 * 1024 * 1024))
         state = _state(stage)
         _verify(snapshot, state, hashes)
-        require(hashes == _inventory(stage, snapshot=False) == _inventory(snapshot, snapshot=True),
+        require(hashes == _inventory(stage, snapshot=False, state=state) == _inventory(snapshot, snapshot=True),
                 "Snapshot changed during restore")
         return _publish(stage, destination, state, len(hashes))
 

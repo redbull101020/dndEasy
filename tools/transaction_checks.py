@@ -137,6 +137,19 @@ def validate_inventory_operation(operation: object) -> dict:
     return operation
 
 
+def check_inventory_step(available: int, operation: dict, equipment: dict) -> None:
+    """A later acquisition cannot retroactively supply an earlier removal."""
+    remaining = available + operation["quantity_change"]
+    if remaining < 0:
+        raise ValidationError("Inventory quantity would become negative")
+    if remaining == 0 and operation["item"] in equipment and operation["quantity_change"] < 0:
+        raise ValidationError("Cannot remove an equipped item")
+
+
+def inventory_triggers(action: str) -> set[str]:
+    return {action, "possess"} if action in {"acquire", "transfer-in"} else {action}
+
+
 def effect_available(effect: dict, item_id: str, actor: str, events: list[dict]) -> bool:
     """An exhausted trigger no longer intercepts a normal inventory action."""
     if effect["frequency"] == "repeatable":

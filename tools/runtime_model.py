@@ -37,17 +37,25 @@ def allowed_target(relative: str) -> bool:
     return re.fullmatch(r"adventures/(?!0000)[0-9]{4}\.md", relative) is not None
 
 
+def section_ranges(text: str, headings: tuple[str, ...], relative: str, level: int = 2) -> dict[str, tuple[int, int]]:
+    """Use the same anchored markers for validation and editing. Inline # is prose."""
+    matches = list(re.finditer(rf"(?m)^{'#' * level} ([^\n]+)\n", text + "\n"))
+    require([m.group(1) for m in matches] == list(headings), f"Invalid section order: {relative}")
+    return {key: (matches[i].end(), matches[i + 1].start() if i + 1 < len(matches) else len(text))
+            for i, key in enumerate(headings)}
+
+
+def section_bodies(text: str, headings: tuple[str, ...], relative: str, level: int = 2) -> dict[str, str]:
+    bodies = {}
+    for key, (start, end) in section_ranges(text, headings, relative, level).items():
+        bodies[key] = text[start:end].strip()
+        require(bodies[key] != "", f"Empty section {key}: {relative}")
+    return bodies
+
+
 def _sections(text: str, title: str, headings: tuple[str, ...], relative: str) -> dict[str, str]:
     require(text.startswith(f"# {title}\n"), f"Invalid title: {relative}")
-    found = re.findall(r"(?m)^## ([^\n]+)$", text)
-    require(found == list(headings), f"Invalid section order: {relative}")
-    result: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        start = text.index(f"## {heading}\n") + len(f"## {heading}\n")
-        end = text.index(f"## {headings[index + 1]}\n", start) if index + 1 < len(headings) else len(text)
-        result[heading] = text[start:end].strip()
-        require(result[heading] != "", f"Empty section {heading}: {relative}")
-    return result
+    return section_bodies(text, headings, relative)
 
 
 def field(text: str, key: str, relative: str) -> str:
@@ -60,6 +68,7 @@ def field(text: str, key: str, relative: str) -> str:
 
 def canonical_number(value: str, key: str, relative: str, *, maximum: int = 2_147_483_647) -> int:
     require(re.fullmatch(r"0|[1-9][0-9]*", value) is not None, f"Invalid {key}: {relative}")
+    require(len(value) <= len(str(maximum)), f"Excessive {key}: {relative}")
     number = int(value)
     require(number <= maximum, f"Excessive {key}: {relative}")
     return number
@@ -93,6 +102,7 @@ STATUS_ACTIONS = {"campaign-pause": ("active", "paused"), "campaign-resume": ("p
 
 
 def pause_action(intent: dict, status: str, stage: str, has_rolls: bool) -> str | None:
+    require(status != "ended", "Campaign has ended")
     ops = [entry["op"] for entry in intent["mutations"]]
     if any(op in STATUS_ACTIONS for op in ops):
         require(len(ops) == 1 and not has_rolls and
@@ -110,6 +120,7 @@ def check_pause_transition(old: bytes, new: bytes, proposal: dict) -> None:
     """A legacy candidate or a recovery must obey the same one-action rule."""
     before, after = old.decode("utf-8"), new.decode("utf-8")
     pair = tuple(field(doc, "Campaign status", "SAVE.md") for doc in (before, after))
+    require(pair[0] != "ended", "Campaign has ended")
     if "paused" not in pair:
         return
     action = next((key for key, statuses in STATUS_ACTIONS.items() if pair == statuses), None)

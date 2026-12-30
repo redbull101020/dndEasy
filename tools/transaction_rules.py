@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from protocol import RECEIPT, validate_node
-from transaction_checks import (REROLL_TYPES, effect_available, expected_effect_event, expected_roll_expression,
-                                operation_event, roll_audit, validate_inventory_operation)
-from transaction_store import (JSON_LIMIT, digest, prepared_manifest, read_bounded, read_existing,
+from transaction_checks import (REROLL_TYPES, check_inventory_step, effect_available, expected_effect_event,
+                                expected_roll_expression, inventory_triggers, operation_event, roll_audit,
+                                validate_inventory_operation)
+from transaction_store import (JSON_LIMIT, digest, pending_write, prepared_manifest, read_bounded, read_existing,
                                read_json, read_status, transaction_folder, tx_path, validate_roll_record, write_durable)
 from v4_core import (ADVENTURE_SECTIONS, CHARACTER_SECTIONS, SAVE_SECTIONS, ValidationError,
                      _sections, catalog_definition, check_reward_truth, currency_events, field, format_item_grants,
@@ -165,14 +167,21 @@ def _receipt(folder: Path, record: dict, index: int) -> dict:
     return {"event": event, "sha256": digest(_roll_bytes(event))}
 
 
-def recorded_rolls(root: Path, folder: Path, *, resume: bool = False) -> dict | None:
-    """Read through the individual receipts. A torn aggregate can only be rebuilt from them."""
+def recorded_rolls(root: Path, folder: Path, *, resume: Callable[[dict], None] | None = None,
+                   recover_receipt: bool = False) -> dict | None:
+    """Verify the entire chain before resuming its final interrupted publication."""
     path = tx_path(root, folder, "rolls.json")
     status_path = tx_path(root, folder, "status")
     status = read_status(root, folder)
     receipts = sorted(p.name for p in folder.glob("roll-*.json"))
-    if any(folder.glob("roll-*.json.tmp-v4")):
-        raise ValidationError("Interrupted roll receipt requires inspection; never silently reroll")
+    resumable = resume is not None and status in {None, "rolled"}
+    temps = list(folder.glob("roll-*.json.tmp-v4"))
+    if temps:
+        expected = f"roll-{len(receipts) + 1:02d}.json"
+        if (not resumable or not recover_receipt or len(temps) != 1 or
+                temps[0].name != expected + ".tmp-v4"):
+            raise ValidationError("Interrupted roll receipt requires explicit recovery; never silently reroll")
+        receipts.append(expected)
     if not receipts:
         if path.exists() or tx_path(root, folder, "rolls.json.tmp-v4").exists() or status == "rolled":
             raise ValidationError("Missing independent durable roll receipt")
@@ -181,7 +190,8 @@ def recorded_rolls(root: Path, folder: Path, *, resume: bool = False) -> dict | 
         raise ValidationError("Roll receipt sequence mismatch")
     record = None
     for index, name in enumerate(receipts):
-        receipt = read_json(tx_path(root, folder, name))
+        member = name + ".tmp-v4" if temps and index == len(receipts) - 1 else name
+        receipt = read_json(tx_path(root, folder, member))
         validate_node(receipt, RECEIPT, "receipt")
         event = receipt["event"]
         if record is None:
@@ -196,23 +206,40 @@ def recorded_rolls(root: Path, folder: Path, *, resume: bool = False) -> dict | 
     prior = read_json(path) if path.exists() else None
     if prior is not None:
         validate_roll_record(prior)
-    resumable = resume and status in {None, "rolled"}
-    if prior is None or _roll_bytes(prior) != _roll_bytes(record):
+    publish = prior is None or _roll_bytes(prior) != _roll_bytes(record)
+    if publish:
         # Only the very last aggregation step may be interrupted. Never replace
         # an existing same-length package whose contents have changed.
         prefix = {**record, "rolls": record["rolls"][:-1], "checks": record["checks"][:-1]}
         interrupted = prior == prefix if len(receipts) > 1 else prior is None
         if not resumable or not interrupted:
             raise ValidationError("Durable roll record differs from sealed receipt")
-        _check_roll_baseline(root, record)
-        write_durable(path, _roll_bytes(record), resume=True)
+    elif temps or tx_path(root, folder, "rolls.json.tmp-v4").exists():
+        raise ValidationError("Unexpected temporary roll file; preserved for inspection")
     if status in {"prepared", "committed"}:
         manifest = prepared_manifest(root, folder)
         if digest(read_bounded(path, JSON_LIMIT)) != manifest["roll_sha256"] or manifest["proposal"]["rolls"] != record["rolls"]:
             raise ValidationError("Durable roll record changed after preparation")
-    if resumable and (status is None or tx_path(root, folder, "status.tmp-v4").exists()):
+    if resumable and (recover_receipt or publish or status is None or tx_path(root, folder, "status.tmp-v4").exists()):
+        # Receipt, aggregate and status are published serially. Two simultaneous
+        # temps or a status preceding its aggregate cannot come from this writer.
+        status_pending = pending_write(status_path, b"rolled\n")
+        if publish and (status_pending or (temps and tx_path(root, folder, "rolls.json.tmp-v4").exists())):
+            raise ValidationError("Conflicting temporary files during roll recovery")
         _check_roll_baseline(root, record)
-        write_durable(status_path, b"rolled\n", resume=True)
+        assert resume is not None
+        resume(record)
+        if temps:
+            index = len(receipts) - 1
+            target = tx_path(root, folder, receipts[index])
+            data = _roll_bytes(_receipt(folder, record, index))
+            if target.exists() or not pending_write(target, data):
+                raise ValidationError("Interrupted roll receipt changed during recovery")
+            write_durable(target, data, resume=True)
+        if publish:
+            write_durable(path, _roll_bytes(record), resume=True)
+        if status is None or status_pending:
+            write_durable(status_path, b"rolled\n", resume=True)
     return record
 
 
@@ -366,6 +393,7 @@ def validate_triggered_inventory_operations(root: Path, folder: Path, overlays: 
                 raise ValidationError("Active equipped curse blocks unequip")
             if action in {"discard", "transfer-out"} and active_binding == "possessed":
                 raise ValidationError("Active possessed curse blocks removal or transfer")
+            check_inventory_step(available, operation, expected_equipment)
             deltas[item_id] = deltas.get(item_id, 0) + operation["quantity_change"]
             if action == "equip":
                 if item_id in expected_equipment or item_id not in after_items:
@@ -410,6 +438,7 @@ def validate_triggered_inventory_operations(root: Path, folder: Path, overlays: 
     for item_id in added_truths:
         if after_truths[item_id]["knowledge"] != "unidentified" or after_truths[item_id]["attempts"]:
             raise ValidationError("New Item Truth must start unidentified without attempts")
+    _check_transfer_definitions(root, overlays, operations, before_truths)
 
 
 def check_curse_projection(relative: str, before: bytes, after: bytes, item_id: str,
@@ -442,6 +471,11 @@ def _verified_audit(root: Path, folder: Path, proposal: dict, next_save: bytes) 
     actual = transition(next_save)
     if any(actual.get(k) != v for k, v in audit.items()):
         raise ValidationError("Transition differs from durable roll audit")
+    if any(re.fullmatch(r"roll[0-9]+-.+", key) and key not in audit for key in actual):
+        raise ValidationError("Extra numbered fields in durable roll audit")
+    if kind == "check" and any(actual.get(key, "none") != "none"
+                               for key in ("old-roll", "reroll-cost", "origin-tx") if key not in audit):
+        raise ValidationError("Unexpected reroll attribution in durable roll audit")
     return audit
 
 
@@ -682,6 +716,15 @@ def _check_item_effect(context: MechanicContext) -> None:
         raise ValidationError("Item effect lacks its triggering inventory operation")
     if trigger not in trigger_matches and operations:
         raise ValidationError("Non-inventory item trigger cannot carry inventory operations")
+    before_events, after_events = save_item_effects(baseline_save), save_item_effects(next_save)
+    for operation in operations:
+        subject = operation["actor"]
+        triggers = inventory_triggers(operation["op"])
+        if subject == actor and trigger in triggers:
+            continue
+        if any(other["trigger"] in triggers and effect_available(other, item_id, subject, after_events)
+               for other in truth["effects"].values()):
+            raise ValidationError("Another inventory trigger requires its own item-effect mechanic")
     _check_inventory_scope(root, overlays, {actor} | {operation["actor"] for operation in operations})
     actor_relative = f"characters/{actor}.md"
     if actor_relative not in overlays:
@@ -697,7 +740,6 @@ def _check_item_effect(context: MechanicContext) -> None:
             not any(old_save_sections[name] != new_save_sections[name]
                     for name in ("Current Scenes", "Active Combat", "Active World State"))):
         raise ValidationError("Item effect did not change functional character or world state")
-    before_events, after_events = save_item_effects(baseline_save), save_item_effects(next_save)
     trigger_event = expected_effect_event(folder.name, "trigger", actor, item_id, effect_id, trigger,
                                           outcome, resolution, roll_id)
     expected_new_events = [trigger_event]
@@ -839,9 +881,7 @@ def _check_inventory_change(context: MechanicContext) -> None:
             if current_item is not None and current_item["identification"] == "unidentified" and item_id not in before_truths and item_id not in after_truths:
                 raise ValidationError("Unidentified inventory operation lacks Item Truth")
             truth = before_truths.get(item_id) or after_truths.get(item_id)
-            trigger_names = {action}
-            if action in {"acquire", "transfer-in"}:
-                trigger_names.add("possess")
+            trigger_names = inventory_triggers(action)
             if truth is not None and any(effect["trigger"] in trigger_names and
                                          effect_available(effect, item_id, actor, before_effects)
                                          for effect in truth["effects"].values()):
@@ -854,6 +894,7 @@ def _check_inventory_change(context: MechanicContext) -> None:
                 raise ValidationError("Active possessed curse blocks removal or transfer")
             if action in {"acquire", "transfer-in"} and item_id not in after_items:
                 raise ValidationError("Inventory addition lacks an item card")
+            check_inventory_step(available, operation, expected_equipment)
             deltas[item_id] = deltas.get(item_id, 0) + operation["quantity_change"]
             if action == "equip":
                 if item_id in expected_equipment or item_id not in after_items:
@@ -897,13 +938,17 @@ def _check_inventory_change(context: MechanicContext) -> None:
     for item_id in added_truths:
         if after_truths[item_id]["knowledge"] != "unidentified" or after_truths[item_id]["attempts"]:
             raise ValidationError("New Item Truth must start unidentified without attempts")
+    _check_transfer_definitions(root, overlays, operations, before_truths)
+
+
+def _check_transfer_definitions(root: Path, overlays: dict[str, bytes], operations: list[dict],
+                                before_truths: dict) -> None:
     for operation in operations:
         if operation["op"] != "transfer-out":
             continue
         source_relative = f"characters/{operation['actor']}.md"
         target_relative = f"characters/{operation['peer']}.md"
         source_items, _source_equipment, _source_events = sheet_inventory(read_existing(root, source_relative), source_relative)
-        _target_before, _target_equipment, _target_events = sheet_inventory(read_existing(root, target_relative), target_relative)
         target_items, _target_after_equipment, _target_after_events = sheet_inventory(overlays[target_relative], target_relative)
         item_id = operation["item"]
         definition = catalog_definition if item_id in before_truths else item_definition
@@ -935,6 +980,7 @@ def _check_adventure_close(context: MechanicContext) -> None:
                          ADVENTURE_SECTIONS, f"adventures/{adventure_id}.md")
     participants = [item.strip() for item in field(scenario["Metadata"], "Participants", f"adventures/{adventure_id}.md").split(",")]
     _check_inventory_scope(root, overlays, participants, closing=True)
+    _check_reward_scope(root, overlays, participants)
     grants = reward_grants(scenario["Rewards"], participants, f"adventures/{adventure_id}.md")
     reward_items = parse_items(scenario["Reward Items"], f"adventures/{adventure_id}.md", reward=True)
     reward_truths = parse_reward_item_truths(scenario["Reward Item Truths"], f"adventures/{adventure_id}.md")
@@ -961,7 +1007,8 @@ def _check_adventure_close(context: MechanicContext) -> None:
         grant = grants[(result, character_id)]
         award = (f"- Award: adventure={adventure_id}; result={result}; gp={grant['gp']}; xp={grant['xp']}; "
                  f"items={format_item_grants(grant['items'])}; markers={','.join(grant['markers']) or 'none'}")
-        if award in before["Awards"] or after["Awards"].count(award) != 1:
+        prior = [] if before["Awards"] == "none" else before["Awards"].splitlines()
+        if award in prior or sorted(after["Awards"].splitlines()) != sorted(prior + [award]):
             raise ValidationError("Reward event is missing or duplicated")
         if gp(overlays[relative]) != gp(read_existing(root, relative)) + grant["gp"]:
             raise ValidationError("Adventure GP reward was not granted exactly")
@@ -1018,9 +1065,48 @@ _MECHANICS = {
 }
 
 
+def _check_reward_scope(root: Path, overlays: dict[str, bytes], recipients=(), payer=None) -> None:
+    """Special events require the exact settlement verified by the corresponding mechanic."""
+    for relative, data in overlays.items():
+        if not relative.startswith("characters/") or Path(relative).stem in recipients:
+            continue
+        old = read_existing(root, relative)
+        if old is None:
+            continue
+        before, after = sheet_sections(old, relative), sheet_sections(data, relative)
+        if before["Features"] != after["Features"] and (
+                sorted(reward_markers(before["Features"])) != sorted(reward_markers(after["Features"]))):
+            raise ValidationError(f"Unrelated reward markers changed: {relative}")
+        if Path(relative).stem != payer and before["Currency Events"] != after["Currency Events"]:
+            _, previous = currency_events(before["Currency Events"], relative)
+            _, current = currency_events(after["Currency Events"], relative)
+            if any(kind != "ordinary" for _, kind, _ in current[len(previous):]):
+                raise ValidationError(f"Special currency event lacks matching reward or reroll: {relative}")
+
+
+def _check_unrolled_transition(save: bytes) -> None:
+    # Existing free-form legacy transitions remain valid, as does an explicit roll=none.
+    dice_fields = {"roll", "old-roll", "origin-tx", "reroll-cost", "check-type", "dice-mode",
+                   "expression", "raw", "modifier", "total"}
+    for part in value(save, "Last transition").split(";"):
+        key, separator, raw = part.strip().partition("=")
+        if not separator:
+            continue
+        if (re.fullmatch(r"roll[0-9]+-.+", key) or
+                key in dice_fields and raw != "none" or
+                key == "paid-reroll" and raw not in {"none", "unavailable"}):
+            raise ValidationError("Transition contains a roll audit without recorded dice")
+
+
 def check_mechanic(root: Path, folder: Path, proposal: dict, overlays: dict[str, bytes]) -> None:
     audit = _verified_audit(root, folder, proposal, overlays["SAVE.md"]) if proposal["rolls"] else {}
     mechanic = proposal.get("mechanic")
+    if not proposal["rolls"]:
+        _check_unrolled_transition(overlays["SAVE.md"])
+    kind = (mechanic or {}).get("type")
+    if kind != "adventure-close":
+        payer = mechanic.get("actor") if kind in REROLL_TYPES else None
+        _check_reward_scope(root, overlays, payer=payer)
     if mechanic is None:
         return
     check = _MECHANICS.get(mechanic["type"])

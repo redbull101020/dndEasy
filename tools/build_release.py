@@ -23,7 +23,7 @@ from transaction_store import read_bounded
 from v4_core import _safe_path, validate
 
 
-ARCHIVE_NAME = "GPT-DND-Runtime-v4.2.1-2026-12-30.zip"
+ARCHIVE_NAME = "GPT-DND-Runtime-v4.2.2-2026-12-30.zip"
 CHECKSUM_NAME = ARCHIVE_NAME.removesuffix(".zip") + ".sha256"
 ZIP_TIMESTAMP = (2026, 12, 30, 0, 0, 0)
 
@@ -88,6 +88,10 @@ TOOL_FILES = tuple(f"tools/{name}" for name in (
     "test_v421_commit.py",
     "test_v421_context.py",
     "test_v421_mechanics.py",
+    "test_v422_commit.py",
+    "test_v422_context.py",
+    "test_v422_mechanics.py",
+    "test_v422_runtime.py",
     "dice.py",
     "state_commit.py",
     "state_render.py",

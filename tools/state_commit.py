@@ -37,12 +37,18 @@ from transaction_rules import (
     transition, value,
 )
 from transaction_store import (
-    CHECK_TYPES, JSON_LIMIT, MANIFEST_LIMIT, canonical_path, digest, load_proposal,
+    CHECK_TYPES, JSON_LIMIT, MANIFEST_LIMIT, STATUS_LIMIT, canonical_path, digest, load_proposal,
     operation_status, pending_write, prepared_manifest, read_bounded, read_existing, read_json, read_status,
     target_list, transaction_folder, tx_path, unfinished_transaction, write_abort, write_durable,
 )
 from runtime_model import check_pause_transition, check_stage_step
 from v4_core import ValidationError, field, inventory_events, item_truth_definition, validate
+
+
+def _require_single_writer(root: Path, folder: Path) -> None:
+    conflict = unfinished_transaction(root, folder)
+    if conflict is not None:
+        raise ValidationError(f"Another unfinished transaction: {conflict}")
 
 
 def begin(root: Path, identifier: str, *, validate_state: bool = True) -> dict[str, object]:
@@ -51,9 +57,7 @@ def begin(root: Path, identifier: str, *, validate_state: bool = True) -> dict[s
     if validate_state:
         validate(root, check_transactions=False)
     folder = transaction_folder(root, identifier, missing=True)
-    conflict = unfinished_transaction(root, folder)
-    if conflict is not None:
-        raise ValidationError(f"Another unfinished transaction: {conflict}")
+    _require_single_writer(root, folder)
     if folder.exists() and not folder.is_dir():
         raise ValidationError("Transaction path is not a directory")
     folder.mkdir(exist_ok=True)
@@ -69,6 +73,41 @@ def _persist_roll(root: Path, folder: Path, record: dict) -> None:
     write_durable(receipt, _roll_bytes(_receipt(folder, record, index)))
     write_durable(tx_path(root, folder, "rolls.json"), _roll_bytes(record))
     write_durable(tx_path(root, folder, "status"), b"rolled\n")
+
+
+def _require_roll_allowed(status: str) -> None:
+    if status == "paused":
+        raise ValidationError("Campaign is paused; resume before rolling")
+    if status == "ended":
+        raise ValidationError("Campaign has ended; no new rolls allowed")
+
+
+def _check_roll_recovery(root: Path, folder: Path, record: dict) -> None:
+    """The chain and its pre-roll hashes were checked before this callback."""
+    _require_single_writer(root, folder)
+    state = validate(root, check_transactions=False)
+    # Older releases allowed checks after the campaign ended. A matching,
+    # already generated result can still be recovered and then cancelled.
+    if state["campaign_status"] == "paused":
+        raise ValidationError("Campaign is paused; cannot publish a new roll")
+    save = read_existing(root, "SAVE.md")
+    roster = re.findall(r"(?m)^- Character: (pc-[a-z0-9-]+) \|", save_sections(save)["Player Characters"])
+    for roll, check in zip(record["rolls"], record["checks"]):
+        actor = check["actor"]
+        if actor is not None:
+            if actor not in roster:
+                raise ValidationError("Recorded actor is not on the roster")
+            if state["workflow_stage"] in {"playable", "playing"}:
+                sheet = read_existing(root, f"characters/{actor}.md")
+                if value(sheet, "Character status") != "ready":
+                    raise ValidationError("Only a ready character may make an active check")
+        parsed = parse_expression(roll["expression"])
+        if parsed.normalized != roll["expression"] or (
+                check["type"].startswith("item-") and (parsed.count, parsed.sides) != (1, 20)):
+            raise ValidationError("Invalid expression in interrupted check")
+        if check["origin_transaction"]:
+            _reroll_context(root, check["origin_transaction"], actor, check["resolution"],
+                            check["type"], _roll_params(roll))
 
 
 def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str, dc: int,
@@ -92,7 +131,20 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
     status = operation_status(root, folder)
     if status == "aborted":
         raise ValidationError("An aborted roll cannot be reused")
-    record = recorded_rolls(root, folder, resume=True)
+
+    def check_request(previous: dict, check: dict) -> None:
+        if (previous["id"] != roll_id or _roll_params(previous) != params or
+                check["origin_transaction"] != reroll_origin or
+                ((actor is not None or no_pc) and actor != check["actor"]) or
+                (resolution is not None and resolution != check["resolution"]) or
+                (check_type is not None and check_type != check["type"])):
+            raise ValidationError("Roll ID was already used with other parameters or another roll is pending")
+
+    def retry(pending: dict) -> None:
+        check_request(pending["rolls"][-1], pending["checks"][-1])
+        _check_roll_recovery(root, folder, pending)
+
+    record = recorded_rolls(root, folder, resume=retry)
     if any(tx_path(root, folder, name).exists() for name in ("rolls.json.tmp-v4", "status.tmp-v4")):
         raise ValidationError("Interrupted durable roll write requires inspection; never silently reroll")
     if record is not None:
@@ -100,21 +152,14 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
             _check_roll_baseline(root, record)
         for previous, check in zip(record["rolls"], record["checks"]):
             if previous["id"] == roll_id:
-                if (_roll_params(previous) != params or check["origin_transaction"] != reroll_origin or
-                        ((actor is not None or no_pc) and actor != check["actor"]) or
-                        (resolution is not None and resolution != check["resolution"]) or
-                        (check_type is not None and check_type != check["type"])):
-                    raise ValidationError("Roll ID was already used with other parameters")
+                check_request(previous, check)
                 return previous
     if status not in {None, "rolled"}:
         raise ValidationError("Dice roll cannot be added to this package status")
-    conflict = unfinished_transaction(root, folder)
-    if conflict is not None:
-        raise ValidationError(f"Another unfinished transaction: {conflict}")
+    _require_single_writer(root, folder)
     current_save = read_existing(root, "SAVE.md")
     assert current_save is not None
-    if value(current_save, "Campaign status") == "paused":
-        raise ValidationError("Campaign is paused; resume before rolling")
+    _require_roll_allowed(value(current_save, "Campaign status"))
     fast = value(current_save, "Workflow stage") in {"playable", "playing"}
     baseline = validate(root, turn=fast, check_transactions=False)
     if record is None:
@@ -253,9 +298,7 @@ def prepare(root: Path, folder: Path) -> dict:
     present_status = operation_status(root, folder)
     if present_status not in {None, "rolled", "preparing"}:
         raise ValidationError("Transaction is already prepared")
-    conflict = unfinished_transaction(root, folder)
-    if conflict is not None:
-        raise ValidationError(f"Another unfinished transaction: {conflict}")
+    _require_single_writer(root, folder)
     proposal = load_proposal(root, folder)
     assert_recorded_rolls(root, folder, proposal)
     targets = target_list(proposal)
@@ -415,7 +458,18 @@ def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
 def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict:
     status_path = tx_path(root, folder, "status")
     status = operation_status(root, folder)
-    if status == "preparing" or (status in {None, "rolled"} and pending_write(status_path, b"preparing\n")):
+    if status in {None, "rolled"}:
+        temp = tx_path(root, folder, "status.tmp-v4")
+        if temp.exists() and read_bounded(temp, STATUS_LIMIT) == b"preparing\n":
+            status = "preparing"
+        elif recovery:
+            # Finish only the dice publication. There is no approved candidate
+            # to apply yet, and returning a check result here could leak DM dice.
+            record = recorded_rolls(root, folder, recover_receipt=True,
+                                    resume=lambda data: _check_roll_recovery(root, folder, data))
+            if record is not None:
+                return {"status": "rolled", "transaction": folder.name, "roll_id": record["rolls"][-1]["id"]}
+    if status == "preparing":
         prepare(root, folder)
         recovery = True
         status = "prepared"
@@ -423,6 +477,7 @@ def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict
         return _replay_receipt(root, folder, prepared_manifest(root, folder))
     if status != "prepared":
         raise ValidationError("Transaction status is not prepared")
+    _require_single_writer(root, folder)
     manifest = prepared_manifest(root, folder)
     _verify_prepared_rolls(root, folder, manifest)
     files = manifest["files"]
@@ -482,8 +537,8 @@ def resolve_check(root: Path, identifier: str, roll_id: str, expression: str, mo
         raise ValidationError("Transaction ID must contain exactly eight digits")
     candidate = transaction_folder(root, identifier, missing=True)
     existed = candidate.exists()
-    if not existed and value(read_existing(root, "SAVE.md"), "Campaign status") == "paused":
-        raise ValidationError("Campaign is paused; resume before rolling")
+    if not existed:
+        _require_roll_allowed(value(read_existing(root, "SAVE.md"), "Campaign status"))
     # roll_once performs the revision-appropriate validation, so avoid doing a
     # second full validation here merely to create the transaction directory.
     begin(root, identifier, validate_state=False)

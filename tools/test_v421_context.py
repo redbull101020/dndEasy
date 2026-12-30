@@ -48,7 +48,8 @@ class ContextV421Tests(unittest.TestCase):
         save = line((root / "SAVE.md").read_text(encoding="utf-8"), "Recent context", recent)
         for key in ("Campaign time", "Last transition", "Location", "Situation", "Visible entities", "Immediate dangers"):
             save = line(save, key, text.strip())
-        save = save.replace("- Status: ", "- Status: " + text)
+        # Keep the oversized combat payload in a free-text field, not the status enum.
+        save = save.replace("- Status: inactive", "- Status: active\n- Round: 1\n- Situation: " + text.strip())
         for section in ("Active Quests", "Active World State", "Secret Facts", "Clocks",
                         "NPC Intentions", "Plans"):
             save = save.replace(f"## {section}\n", f"## {section}\n\n{text.strip()}\n")

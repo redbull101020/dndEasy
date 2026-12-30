@@ -113,6 +113,34 @@ class TransactionStoreTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             commit.abort(self.root, self.folder, "test")
 
+    def test_directory_link_in_status_slot_is_rejected_before_any_read(self):
+        # Windows permits junctions even when creating a file symlink is unavailable.
+        destination = self.root / "journal"
+        source = destination / "sentinel"
+        source.write_bytes(b"committed\n")
+        link = self.folder / "status"
+        if os.name == "nt":
+            import _winapi
+            try:
+                _winapi.CreateJunction(str(destination), str(link))
+            except PermissionError as exc:
+                self.skipTest(f"Junctions unavailable: {exc.strerror}")
+        else:
+            link.symlink_to(destination, target_is_directory=True)
+        try:
+            self.assertTrue(link.is_junction() if os.name == "nt" else link.is_symlink())
+            with patch.object(Path, "open", side_effect=AssertionError("unexpected file access")):
+                with self.assertRaisesRegex(ValidationError, "Symlink or reparse"):
+                    store.read_status(self.root, self.folder)
+                with self.assertRaisesRegex(ValidationError, "Symlink or reparse"):
+                    commit.abort(self.root, self.folder, "test")
+        finally:
+            if os.name == "nt":
+                link.rmdir()
+            else:
+                link.unlink()
+        self.assertEqual(source.read_bytes(), b"committed\n")
+
     def test_linked_transaction_directory_and_nested_candidate_are_rejected(self):
         # Use a genuine junction on Windows, where symlinks may require extra privileges.
         destination = self.root / "journal"

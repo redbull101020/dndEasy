@@ -783,6 +783,8 @@ def build_context(root: Path, profile: str, *, actor: str | None = None, item: s
             "dm_private": private_item_view(save, actor, items[item], component),
         }
     elif profile == "close":
+        if validation["active_adventure"] == "none":
+            raise ValidationError("Close profile requires an active adventure")
         _path, adventure = verify_linked(root, save, "adventure", sources)
         participants = [item.strip() for item in field(adventure["Metadata"], "Participants", _path).split(",")]
         grants = reward_grants(adventure["Rewards"], participants, _path)

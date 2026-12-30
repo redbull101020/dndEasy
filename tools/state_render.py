@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from protocol import validate_intent
-from runtime_model import STATUS_ACTIONS, pause_action
+from runtime_model import STATUS_ACTIONS, pause_action, section_ranges
 from transaction_rules import (
     check_mechanic,
     expected_effect_event,
@@ -130,7 +130,7 @@ def set_field(document: str, key: str, value: object, relative: str) -> str:
     if "\n" in rendered or "\r" in rendered or len(rendered) > 8192:
         raise ValidationError(f"Invalid field value: {relative}/{key}")
     pattern = rf"(?m)^- {re.escape(key)}:[ \t]*(.*)$"
-    updated, count = re.subn(pattern, f"- {key}: {rendered}", document)
+    updated, count = re.subn(pattern, lambda _: f"- {key}: {rendered}", document)
     if count != 1:
         raise ValidationError(f"Field {key} occurs {count} times: {relative}")
     return updated
@@ -139,10 +139,7 @@ def set_field(document: str, key: str, value: object, relative: str) -> str:
 def replace_section(document: str, heading: str, content: str, headings: tuple[str, ...], relative: str) -> str:
     if heading not in headings or not content.strip():
         raise ValidationError(f"Invalid section replacement: {relative}/{heading}")
-    index = headings.index(heading)
-    start_marker = f"## {heading}\n"
-    start = document.index(start_marker) + len(start_marker)
-    end = document.index(f"## {headings[index + 1]}\n", start) if index + 1 < len(headings) else len(document)
+    start, end = section_ranges(document, headings, relative)[heading]
     suffix = document[end:]
     return document[:start] + "\n" + content.strip() + "\n\n" + suffix.lstrip("\n")
 
@@ -150,10 +147,7 @@ def replace_section(document: str, heading: str, content: str, headings: tuple[s
 def replace_subsection(section: str, heading: str, content: str, allowed: tuple[str, ...], relative: str) -> str:
     if heading not in allowed or not content.strip():
         raise ValidationError(f"Invalid subsection replacement: {relative}/{heading}")
-    index = allowed.index(heading)
-    marker = f"### {heading}\n"
-    start = section.index(marker) + len(marker)
-    end = section.index(f"### {allowed[index + 1]}\n", start) if index + 1 < len(allowed) else len(section)
+    start, end = section_ranges(section, allowed, relative, level=3)[heading]
     return section[:start] + "\n" + content.strip() + "\n\n" + section[end:].lstrip("\n")
 
 
@@ -487,12 +481,12 @@ def apply_inventory_operations(transaction_id: str, operations: list[dict], char
 def replace_scene_field(save_text: str, scene_id: str, key: str, value: str) -> str:
     save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
     scenes = save["Current Scenes"]
-    marker = f"### Scene {scene_id}\n"
-    if marker not in scenes:
+    marker = re.search(rf"(?m)^### Scene {re.escape(scene_id)}$", scenes)
+    if marker is None:
         raise ValidationError("Unknown scene")
-    start = scenes.index(marker)
-    following = re.search(r"(?m)^### Scene ", scenes[start + len(marker):])
-    end = start + len(marker) + following.start() if following else len(scenes)
+    start = marker.start()
+    following = re.search(r"(?m)^### Scene ", scenes[marker.end():])
+    end = marker.end() + following.start() if following else len(scenes)
     block = scenes[start:end]
     updated = set_field(block, key, value, "SAVE.md")
     scenes = scenes[:start] + updated + scenes[end:]
@@ -579,7 +573,7 @@ def apply_mutations(save_text: str, characters: dict[str, str], mutations: objec
             if resources == "none":
                 resources = line_value
             elif re.search(rf"(?m)^- {re.escape(name)}: ", resources):
-                resources = re.sub(rf"(?m)^- {re.escape(name)}: .*$", line_value, resources)
+                resources = re.sub(rf"(?m)^- {re.escape(name)}: .*$", lambda _: line_value, resources)
             else:
                 resources += "\n" + line_value
             characters[actor] = update_character_section(characters[actor], actor, "Resources", resources)
@@ -615,7 +609,7 @@ def apply_mutations(save_text: str, characters: dict[str, str], mutations: objec
             if key == "Status" and value_text == "inactive":
                 combat = "- Status: inactive"
             elif re.search(rf"(?m)^- {re.escape(key)}: ", combat):
-                combat = re.sub(rf"(?m)^- {re.escape(key)}: .*$", f"- {key}: {value_text}", combat)
+                combat = re.sub(rf"(?m)^- {re.escape(key)}: .*$", lambda _: f"- {key}: {value_text}", combat)
             else:
                 combat += f"\n- {key}: {value_text}"
             save_text = replace_section(save_text, "Active Combat", combat, SAVE_SECTIONS, "SAVE.md")
@@ -625,8 +619,7 @@ def apply_mutations(save_text: str, characters: dict[str, str], mutations: objec
             save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
             world = save["Active World State"]
             headings = ("Facts", "Important NPCs", "Consequences", "Operational Notes")
-            start = world.index("### Consequences\n") + len("### Consequences\n")
-            end = world.index("### Operational Notes\n", start)
+            start, end = section_ranges(world, headings, "SAVE.md", level=3)["Consequences"]
             body = world[start:end].strip()
             body = append_list_line(body, "- Consequence: " + checked_text(mutation["value"], "world consequence"))
             world = replace_subsection(world, "Consequences", body, headings, "SAVE.md")

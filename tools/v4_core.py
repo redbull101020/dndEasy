@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from transaction_store import iter_transaction_statuses
 from runtime_model import (ADVENTURE_ID, CAMPAIGN_ID, CHARACTER_ID, DIGEST, FORMAT_VERSION,
                            MAX_TEXT_BYTES, RECENT_CONTEXT_MAX_CHARS, REPARSE, STAGES,
-                           ValidationError, _sections, allowed_target, canonical_number, field, require, timestamp)
+                           ValidationError, _sections, allowed_target, canonical_number, field, require, section_bodies, timestamp)
 
 
 BASE_FILES = ("CAMPAIGN.md", "SAVE.md", "AGENTS.md", "PROJECT_INSTRUCTIONS.md")
@@ -23,13 +23,13 @@ BASE_DIRS = ("characters", "adventures", "transactions", "workshops", "reference
 REVIEWED_OPERATIONAL_SHA256 = {
     "SETUP_GUIDE.md": "fdda2e76e0285dd5991742509cfbfac9d76b745a8c6fb171229d5b3e42bc3cff",
     "tools/cli_errors.py": "b3584e8416ef61f19dde792ba9f9f5a8b34ee237ecb11912dbf7b62763e9b5f2",
-    "tools/runtime_model.py": "b129a01dbdd6917a98909f10ef5305d8d08c2993f32d378c6dd815e8e314d7ec",
+    "tools/runtime_model.py": "1c91d054e041c21ab10ff20cd92257fe319fced8a9174b33960624d54e2b0fd3",
     "tools/protocol.py": "b2df1c43f83bfd5e992343117793abedf09c6fa808e7325c1e74da36c5d53b5c",
-    "tools/snapshot.py": "dbc1427443b0cd81e9b34920a84ec5faf3abe6befdfb3b703c83b626d0259fc1",
+    "tools/snapshot.py": "b9daf87d83507c9ad702eb7c8982625c58b2308f46a1b978672596b7a32aeecb",
     "tools/transaction_store.py": "306a77779cc5d683f00e036ef92787baf0c88a7775bde77f962b07c93e380dcf",
-    "tools/transaction_rules.py": "3ca84366530dea214490cfccd7e3c4bb69845a68bae9d9d1ba7237ae196e9f5c",
-    "tools/transaction_checks.py": "1ba101ae404f1270074da788cc2c440ec1fc3d1c85fa4c7da38ba2d1e9647119",
-    "AGENTS.md": "dc7f4c78932603712837ab72957507c8b8466cdf94f5b03c460e3fe585a92c26",
+    "tools/transaction_rules.py": "2bf44b7a787a816b2f8855a50ca4ba0d4b0b3329e8574ec7567bd16ed2e51d6b",
+    "tools/transaction_checks.py": "2e8d2af61e4c5ed5430b38a6c015fbc39e7a142a0fb65ffc21ae077e74d28a52",
+    "AGENTS.md": "3d0bbb6a1655444adde9c26dca6e16fc6aa5c8ed45ce1465054563a0d8fb0058",
     "PROJECT_INSTRUCTIONS.md": "2b28577a092f6567ea16c3e244eea13d2445924f141742fc3007ca9f809ef6e1",
     "workshops/COORDINATOR_GUIDE.md": "9c4e7b1210395563af5a33c6f96a4b4ef4794f974b8e77e569c7d4169db4cc3c",
     "workshops/LORE_GUIDE.md": "e70002f828c97d170406bd29e537823307fedc39c4dcc4781b57d295df270bfd",
@@ -40,11 +40,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "143683aeac467ad0b91bb9c7d142a373b69aa5d05d04a271eb7bc4228f408c84",
-    "tools/state_render.py": "00646c58916e4cc2a01a0121a9e4cade39963628f2010316200d99a4ef683d0f",
-    "tools/turn_context.py": "b0e4a3ee7a66be2a75ab046b0b32b74240846a9cc85605db9a7e5b414be2cb5f",
+    "tools/state_commit.py": "a8fb96088b5cd55da44ac7f3ada58a79e7d7aa2867f47d9662aabda57a955386",
+    "tools/state_render.py": "b2aae6975417a568136160fb8282d049209e8aaecd90f3f7e52e5b2657a3fbfa",
+    "tools/turn_context.py": "3907975b5ee1c27164ae8966a5bfae9b27cab27eb2b900984f3bbcd3b833f67e",
     "tools/validate_runtime.py": "c6c417015f0d5c24de1543e1696f6d86994c1978d7c41dd37f3c5c430b8c20a0",
-    "tools/build_release.py": "01e5fcf17940e434d5a9b5e58d6dd52b9682cf5e9031be3cad7edb8fdde6dbe7",
+    "tools/build_release.py": "7a016096657fb4f838df7000e8d4ce54fae028a5fb55a8c49834a140c7c29438",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -327,16 +327,7 @@ def identified_projection(item: dict[str, object], curse_status: str = "none") -
 
 def dm_private_sections(section: str, relative: str = "SAVE.md") -> dict[str, str]:
     headings = ("Item Truth Registry", "Item Effect Ledger", "Secret Facts", "Clocks", "NPC Intentions", "Plans")
-    found = re.findall(r"(?m)^### ([^\n]+)$", section)
-    require(found == list(headings), f"Invalid DM Private State order: {relative}")
-    result: dict[str, str] = {}
-    for index, heading in enumerate(headings):
-        marker = f"### {heading}\n"
-        start = section.index(marker) + len(marker)
-        end = section.index(f"### {headings[index + 1]}\n", start) if index + 1 < len(headings) else len(section)
-        result[heading] = section[start:end].strip()
-        require(result[heading] != "", f"Empty DM private subsection {heading}: {relative}")
-    return result
+    return section_bodies(section, headings, relative, level=3)
 
 
 def parse_item_truth_registry(dm_private: str, relative: str = "SAVE.md") -> dict[str, dict[str, object]]:
@@ -481,7 +472,10 @@ def parse_reward_item_truths(section: str, relative: str) -> dict[str, dict[str,
         return {}
     wrapped = ("### Item Truth Registry\n\n" + section + "\n\n### Item Effect Ledger\n\nnone\n\n"
                "### Secret Facts\n\nnone\n\n### Clocks\n\nnone\n\n### NPC Intentions\n\nnone\n\n### Plans\n\nnone")
-    return parse_item_truth_registry(wrapped, relative)
+    truths = parse_item_truth_registry(wrapped, relative)
+    require(all(not truth["attempts"] for truth in truths.values()),
+            f"Reward item cannot include identification attempts: {relative}")
+    return truths
 
 
 def parse_item_effect_ledger(dm_private: str, relative: str = "SAVE.md") -> list[dict[str, object]]:
@@ -741,8 +735,10 @@ def _validate_character(text: str, character_id: str, campaign_id: str, revision
                 speed == base_values["speed"] + modifier_totals["speed"] and
                 int(hp_match.group(2)) == base_values["max-hp"] + modifier_totals["max-hp"],
                 f"Equipment-adjusted combat state mismatch: {relative}")
-        require(re.fullmatch(r"(0|[1-9][0-9]*) / ([1-9][0-9]*)d(4|6|8|10|12)", field(combat, "Hit Dice (current / max)", relative)) is not None,
-                f"Invalid Hit Dice: {relative}")
+        dice = re.fullmatch(r"(0|[1-9][0-9]*) / ([1-9][0-9]*)d(4|6|8|10|12)",
+                            field(combat, "Hit Dice (current / max)", relative))
+        require(dice is not None and canonical_number(dice[1], "Hit Dice", relative) <=
+                canonical_number(dice[2], "Maximum Hit Dice", relative), f"Invalid Hit Dice: {relative}")
     currency = sections["Currency"]
     gold = 0
     if currency != "none":
@@ -892,14 +888,14 @@ def _validate_adventure(text: str, adventure_id: str, campaign_id: str,
 
 def _validate_scenes(section: str, characters: dict[str, dict[str, object]], stage: str) -> None:
     focus = field(section, "Focus scene", "SAVE.md")
-    scene_headers = re.findall(r"(?m)^### Scene ([a-z0-9-]+)$", section)
+    scenes = list(re.finditer(r"(?m)^### Scene ([a-z0-9-]+)$", section))
+    scene_headers = [m[1] for m in scenes]
     require(1 <= len(scene_headers) <= 24 and len(scene_headers) == len(set(scene_headers)), "Invalid scene roster")
     require(focus in scene_headers, "Focus scene is missing")
     memberships: list[str] = []
-    for scene_id in scene_headers:
-        start = section.index(f"### Scene {scene_id}\n")
-        next_scene = re.search(r"(?m)^### Scene ", section[start + 1:])
-        block = section[start: start + 1 + next_scene.start()] if next_scene else section[start:]
+    for index, marker in enumerate(scenes):
+        end = scenes[index + 1].start() if index + 1 < len(scenes) else len(section)
+        block = section[marker.end():end]
         pc_value = field(block, "Player characters", "SAVE.md")
         if pc_value != "none":
             members = [item.strip() for item in pc_value.split(",")]
@@ -1065,12 +1061,18 @@ def _validate_inventory_state(characters, item_truths, item_effect_events) -> No
 def _completed_adventures(root, overlay, save, save_rev, turn, characters, active, candidate) -> set[str]:
     ledger = save["Adventure Ledger"]
     completed: set[str] = set()
+    previous_revision = 0
+    recipients = {actor: set() for actor in characters}
     if ledger != "none":
         for line in ledger.splitlines():
             match = re.fullmatch(r"- Adventure: ([0-9]{4}) \| result: (success|failure|abandon) \| reward: granted \| save-revision: ([1-9][0-9]*) \| sha256: ([0-9a-f]{64})", line)
             require(match is not None, "Invalid adventure ledger line")
             adventure_id = match.group(1)
-            require(adventure_id not in completed and int(match.group(3)) <= save_rev, "Duplicate or future adventure reward")
+            require(adventure_id not in completed, "Duplicate adventure reward")
+            revision = canonical_number(match[3], "Adventure ledger revision", "SAVE.md")
+            require(adventure_id == f"{len(completed) + 1:04d}" and previous_revision < revision <= save_rev,
+                    "Nonsequential or future adventure reward")
+            previous_revision = revision
             if not turn:
                 previous = _read(root, f"adventures/{adventure_id}.md", overlay)
                 assert previous is not None
@@ -1085,12 +1087,13 @@ def _completed_adventures(root, overlay, save, save_rev, turn, characters, activ
                     require(character_id in characters and characters[character_id]["awards"].get(adventure_id) ==
                             {"result": match.group(2), **previous_grants[(match.group(2), character_id)]},
                             f"Completed adventure award missing/mismatched: {adventure_id}/{character_id}")
+                    recipients[character_id].add(adventure_id)
             completed.add(adventure_id)
         require(active not in completed and candidate not in completed, "Closed adventure cannot be reactivated")
     if not turn:
         for character_id, character in characters.items():
-            require(set(character["awards"]) <= completed,
-                    f"Character has an award absent from adventure ledger: {character_id}")
+            require(set(character["awards"]) == recipients[character_id],
+                    f"Character has an award without participation: {character_id}")
     return completed
 
 
@@ -1156,6 +1159,9 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
         require(field(campaign["Rules Baseline"], "Rules edition", "CAMPAIGN.md") in {"dnd-5e-2014", "dnd-5e-2024"}, "Unsupported rules edition")
         target_size = canonical_number(field(campaign["Party Setup"], "Target party size", "CAMPAIGN.md"), "Target party size", "CAMPAIGN.md", maximum=12)
         require(1 <= target_size <= 12, "Target party size must be 1-12")
+        campaign_start = canonical_number(field(campaign["Character Creation"], "Starting level", "CAMPAIGN.md"),
+                                          "Starting level", "CAMPAIGN.md", maximum=20)
+        require(campaign_start > 0, "Starting level must be 1-20")
         method = field(campaign["Character Creation"], "Ability score method", "CAMPAIGN.md").lower()
         if any(token in method for token in ("roll", "брос", "куб")):
             require(field(campaign["Roll Policy"], "Roll authority", "CAMPAIGN.md") != "not-set", "Random abilities need roll authority before creation")
@@ -1196,7 +1202,6 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
         if not turn:
             require(story is not None, "Campaign story is missing")
             _validate_story(story, campaign_id)
-            campaign_start = canonical_number(field(campaign["Character Creation"], "Starting level", "CAMPAIGN.md"), "Starting level", "CAMPAIGN.md", maximum=20)
             require(field(_sections(story, "Campaign Story", STORY_SECTIONS, "CAMPAIGN_STORY.md")["Metadata"],
                           "Starting level", "CAMPAIGN_STORY.md") == str(campaign_start), "Story/campaign starting level mismatch")
     candidate = field(smeta, "Adventure candidate", "SAVE.md")
@@ -1254,15 +1259,17 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
         require(int(candidate) == len(completed) + 1, "Candidate adventure number must follow completed adventures")
     if active != "none":
         require(int(active) == len(completed) + 1, "Active adventure number must follow completed adventures")
-    if stage == "playable":
-        require(campaign_status in {"active", "paused"}, "Playable adventure must be active or paused")
-    if campaign_status == "paused":
-        require(stage in {"playable", "playing", "between-adventures"}, "Invalid paused stage")
-    if stage == "playing":
-        require(campaign_status in {"active", "paused"}, "Playing campaign status mismatch")
-    require(save["Active Combat"].startswith("- Status: "), "Combat status missing")
-    if stage not in {"playable", "playing"}:
-        require(save["Active Combat"] == "- Status: inactive", "Combat may not run during setup/between adventures")
+    require((stage == "complete") == (campaign_status == "ended"), "Completed campaign status mismatch")
+    combat = save["Active Combat"]
+    status = field(combat, "Status", "SAVE.md")
+    require(status in {"active", "inactive"}, "Invalid combat status")
+    if status == "inactive":
+        require(combat == "- Status: inactive", "Inactive combat retains active fields")
+    else:
+        require(stage in {"playing", "playable"}, "Combat may not run during setup/between adventures")
+        if re.search(r"(?m)^- Round:", combat):
+            require(canonical_number(field(combat, "Round", "SAVE.md"), "Round", "SAVE.md") > 0,
+                    "Round must be positive")
     return {
         "status": "PASS", "scope": "turn" if turn else "full", "format_version": FORMAT_VERSION,
         "campaign_id": campaign_id, "configuration_revision": config_rev,
