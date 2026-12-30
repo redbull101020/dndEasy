@@ -59,13 +59,16 @@ def _require_single_writer(root: Path, folder: Path) -> None:
 def begin(root: Path, identifier: str, *, validate_state: bool = True) -> dict[str, object]:
     if re.fullmatch(r"[0-9]{8}", identifier) is None:
         raise ValidationError("Transaction ID must contain exactly eight digits")
-    if validate_state:
-        validate(root, check_transactions=False)
+    state = validate(root, check_transactions=False) if validate_state else None
     folder = transaction_folder(root, identifier, missing=True)
     _require_single_writer(root, folder)
     if folder.exists() and not folder.is_dir():
         raise ValidationError("Transaction path is not a directory")
-    folder.mkdir(exist_ok=True)
+    if not folder.exists():
+        status = state["campaign_status"] if state else value(read_existing(root, "SAVE.md"), "Campaign status")
+        if status == "ended":
+            raise ValidationError("Campaign has ended; no new transactions allowed")
+        folder.mkdir()
     return {"status": operation_status(root, folder) or "open", "transaction": identifier}
 
 
@@ -254,17 +257,29 @@ def _draft_blocking_recovery(root: Path, folder: Path) -> bool:
     return True
 
 
+def _verified_cancellation(root: Path, folder: Path) -> dict:
+    """Read a completed cancellation without relying on today's game state."""
+    if any(tx_path(root, folder, name).exists() for name in
+           ("manifest.json", "abort.json.tmp-v4", "status.tmp-v4")):
+        raise ValidationError("Conflicting cancellation records")
+    record = recorded_rolls(root, folder)
+    original = read_json(tx_path(root, folder, "abort.json"), ABORT_LIMIT)
+    validate_rolls(original.get("rolls"))
+    reason = original.get("reason")
+    if (not isinstance(reason, str) or not reason.strip() or len(reason) > 1000 or
+            original != {"reason": reason, "rolls": record["rolls"] if record else []}):
+        raise ValidationError("Inconsistent cancellation record")
+    return original
+
+
 @serialized_writer
 def abort(root: Path, folder: Path, reason: str) -> dict:
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
         raise ValidationError("Abort requires a concrete reason")
     current = read_status(root, folder)
     if current == "aborted":
-        record = recorded_rolls(root, folder)
-        original = read_json(tx_path(root, folder, "abort.json"), ABORT_LIMIT)
-        validate_rolls(original.get("rolls"))
-        if (original != {"reason": reason, "rolls": record["rolls"] if record else []}
-                or tx_path(root, folder, "manifest.json").exists()):
+        original = _verified_cancellation(root, folder)
+        if reason != original["reason"]:
             raise ValidationError("Abort record conflicts with the original cancellation")
         return {"status": "aborted", **original, "replayed": True}
     cancellation = _cancellation_plan(root, folder, current, reason)
@@ -532,9 +547,30 @@ def _verify_prepared_rolls(root: Path, folder: Path, manifest: dict) -> None:
         raise ValidationError("Roll record differs from the prepared baseline")
 
 
-def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
+def _verify_prepared_package(root: Path, folder: Path, manifest: dict) -> None:
+    """Check the original request before applying or acknowledging its result."""
     _verify_prepared_rolls(root, folder, manifest)
+    if load_proposal(root, folder) != manifest["proposal"]:
+        raise ValidationError("Prepared proposal changed")
+    # Legacy proposals have neither renderer metadata nor an intent digest.
+    if request_digest(root, folder, list(manifest["files"])) != manifest.get("intent_sha256"):
+        raise ValidationError("Prepared request changed")
+
+
+def _verify_committed_package(root: Path, folder: Path, manifest: dict) -> None:
+    if any(tx_path(root, folder, name).exists() for name in ("abort.json", "abort.json.tmp-v4", "status.tmp-v4")):
+        raise ValidationError("Conflicting transaction status")
+    _verify_prepared_package(root, folder, manifest)
     check_receipt_save(root, folder, manifest)
+    for target, versions in manifest["files"].items():
+        for version, expected in versions.items():
+            raw = read_existing(root, f"transactions/{folder.name}/{version}/{target}")
+            if digest(raw) != expected:
+                raise ValidationError(f"Changed transaction copy: {folder.name}/{version}/{target}")
+
+
+def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
+    _verify_committed_package(root, folder, manifest)
     current = validate(root)
     receipt = manifest["candidate"]
     if (receipt["campaign_id"] != current["campaign_id"] or
@@ -585,7 +621,7 @@ def _application_plan(root: Path, folder: Path, *, recovery: bool) -> tuple[dict
     status_path = tx_path(root, folder, "status")
     _require_single_writer(root, folder)
     manifest = prepared_manifest(root, folder)
-    _verify_prepared_rolls(root, folder, manifest)
+    _verify_prepared_package(root, folder, manifest)
     files = manifest["files"]
     targets = target_list(manifest["proposal"])
     fast = manifest["candidate"].get("scope") == "turn" and not recovery

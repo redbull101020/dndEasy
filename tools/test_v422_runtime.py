@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from runtime_model import ValidationError, _sections, field
-from state_commit import commit_intent, prepare, resolve_check
+from state_commit import begin, commit_intent, prepare, resolve_check
 from test_state_render import write_intent
 from test_validate_runtime import Fixture, identification_attempt, item_truth_card, line, sha, transaction
 from v4_core import CHARACTER_SECTIONS, SAVE_SECTIONS, parse_reward_item_truths, validate
@@ -105,6 +105,15 @@ class Runtime422Tests(unittest.TestCase):
                 save = line(self.read(fixture), "Campaign status", status)
                 with self.assertRaises(ValidationError):
                     validate(fixture.root, overrides={"SAVE.md": save.encode()})
+
+    def test_completed_campaign_cannot_open_a_draft(self):
+        fixture = self.fixture("complete")
+        before = validate(fixture.root)
+        for validate_state in (True, False):
+            with self.assertRaisesRegex(ValidationError, "ended"):
+                begin(fixture.root, "00000001", validate_state=validate_state)
+        self.assertFalse((fixture.root / "transactions/00000001").exists())
+        self.assertEqual(validate(fixture.root), before)
 
     def test_completed_campaign_cannot_roll(self):
         fixture = self.fixture("complete")

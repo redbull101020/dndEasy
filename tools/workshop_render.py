@@ -72,6 +72,11 @@ def _settings(root: Path, campaign: str, action: dict, metadata: dict) -> str:
     if first:
         allowed = INITIAL_FIELDS | {"Roll authority"}
         require(INITIAL_FIELDS <= data.keys() <= allowed, "Incomplete or unexpected initial settings")
+        # Accept common shorthand at intake without changing validation of existing saves.
+        method = data["Ability score method"].casefold()
+        if re.search(r"\b(?:[0-9]*[dк][0-9]+|random\b|случайн\w*)", method):
+            require("Roll authority" in data and data["Roll authority"].strip() not in {"", "not-set"},
+                    "Random abilities need roll authority before creation")
         access = data["Baseline reference access"]
         if access.startswith("local: references/"):
             ref = _safe_path(root, access.removeprefix("local: "))
@@ -301,6 +306,7 @@ def read_request(stream) -> dict:
     return intent
 
 
+@serialized_writer
 def preview(root: Path, intent: dict, *, current: Path | None = None) -> dict:
     """Validate the complete next bootstrap in memory. No draft or transaction is created."""
     validate_intent(intent)

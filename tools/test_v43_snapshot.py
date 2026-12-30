@@ -9,9 +9,10 @@ from unittest.mock import patch
 
 from runtime_model import ValidationError, WriterBusy
 import snapshot
-from state_commit import commit_intent
+from diagnostics import diagnose
+from state_commit import abort, begin, commit_intent
 from test_state_render import write_intent
-from test_validate_runtime import Fixture, line, sha
+from test_validate_runtime import Fixture, ROOT, line, sha
 import transaction_store
 
 
@@ -34,6 +35,63 @@ class TransferIntegrityTests(unittest.TestCase):
             snapshot.create_snapshot(self.root, self.destination)
         self.assertFalse(self.destination.exists())
 
+    def check_invalid_history(self, relative, changes):
+        """An index matching the damaged file must not authorize a restore."""
+        clean = Fixture("new")
+        self.addCleanup(clean.close)
+        for name in snapshot.PACKAGE_FILES:
+            target = clean.root / name
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / name).read_bytes())
+        archive = self.destination.with_name("archive")
+        snapshot.create_snapshot(self.root, archive)
+        index = archive / snapshot.INDEX
+        metadata = json.loads(index.read_bytes())
+        for change in changes:
+            with self.subTest(relative=relative, change=change):
+                raw = json.dumps(change)
+                (self.root / relative).write_bytes(raw.encode())
+                (archive / relative).write_bytes(raw.encode())
+                metadata["sha256"][relative] = sha(raw)
+                index.write_bytes(json.dumps(metadata).encode())
+                with self.assertRaises(ValidationError):
+                    snapshot.create_snapshot(self.root, self.destination)
+                self.assertFalse(self.destination.exists())
+                with self.assertRaises(ValidationError):
+                    snapshot.restore_snapshot(clean.root, archive, self.destination)
+                self.assertFalse(self.destination.exists())
+
+    def test_snapshots_reject_changed_proposal_even_with_consistent_index(self):
+        folder = self.commit("00000001")
+        path = folder / "proposal.json"
+        self.check_invalid_history(path.relative_to(self.root).as_posix(),
+                                   [{**json.loads(path.read_bytes()), "reason": "Other"}])
+
+    def test_snapshots_reject_invalid_cancellation_even_with_consistent_index(self):
+        begin(self.root, "00000001")
+        folder = self.root / "transactions/00000001"
+        abort(self.root, folder, "Отмена")
+        self.check_invalid_history("transactions/00000001/abort.json", [
+            {"reason": " ", "rolls": []}, {"reason": 1, "rolls": []},
+            {"reason": "Отмена", "rolls": [], "extra": True},
+        ])
+
+    def test_abort_retry_rejects_conflicting_publication(self):
+        begin(self.root, "00000001")
+        folder = self.root / "transactions/00000001"
+        abort(self.root, folder, "Отмена")
+        for name in ("abort.json", "status"):
+            pending = folder / (name + ".tmp-v4")
+            raw = (folder / name).read_bytes()
+            pending.write_bytes(raw)
+            with self.assertRaises(ValidationError):
+                abort(self.root, folder, "Отмена")
+            self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+            self.assertEqual(pending.read_bytes(), raw)
+            pending.unlink()
+        self.assertTrue(abort(self.root, folder, "Отмена")["replayed"])
+
     def test_old_receipt_must_match_its_own_save_not_the_current_one(self):
         folder = self.commit("00000002")
         self.commit("00000001")
@@ -55,7 +113,12 @@ class TransferIntegrityTests(unittest.TestCase):
 
     def test_duplicate_committed_revision_is_rejected(self):
         folder = self.commit("00000001")
-        shutil.copytree(folder, folder.with_name("00000002"))
+        second = shutil.copytree(folder, folder.with_name("00000002"))
+        # Make either package valid on its own, regardless of filesystem iteration order.
+        path = second / "render.json"
+        data = json.loads(path.read_bytes())
+        data["transaction"] = second.name
+        path.write_bytes(json.dumps(data).encode())
         self.reject("Duplicate committed save revision")
 
     def test_missing_intent_digest_must_not_turn_a_request_into_a_legacy_proposal(self):

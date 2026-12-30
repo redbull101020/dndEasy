@@ -46,6 +46,7 @@ class CommitProtocolTests(unittest.TestCase):
                 fixture = self.fixture()
                 folder = fixture.root / "transactions" / TX
                 write_intent(fixture, TX, mutations=[DAMAGE])
+                original = (folder / "intent.json").read_bytes()
                 if prepared:
                     render(fixture.root, TX)
                     prepare(fixture.root, folder)
@@ -55,9 +56,14 @@ class CommitProtocolTests(unittest.TestCase):
                 write_intent(fixture, TX, mutations=[SCENE])
                 with self.assertRaisesRegex(ValidationError, "ID conflict"):
                     commit_intent(fixture.root, TX)
+                for recovery in (True, False):
+                    with self.assertRaises(ValidationError):
+                        apply_or_recover(fixture.root, folder, recovery=recovery)
                 self.assertEqual(before, (fixture.root / "SAVE.md").read_bytes())
-                if prepared:
-                    self.assertEqual(apply_or_recover(fixture.root, folder)["save_revision"], 6)
+                (folder / "intent.json").write_bytes(original)
+                result = apply_or_recover(fixture.root, folder)
+                self.assertEqual(result["save_revision"], 6)
+                self.assertEqual(result.get("replayed", False), not prepared)
 
     def test_second_adventure_cannot_disappear_without_a_grant(self):
         fixture = self.fixture("next-playable")

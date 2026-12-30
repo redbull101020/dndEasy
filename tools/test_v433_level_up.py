@@ -7,7 +7,7 @@ from runtime_model import ValidationError
 from state_commit import apply_or_recover, prepare
 from state_render import character_sections
 from test_v43_recovery import interrupt_before_replace
-from test_v432_workshops import adventure, intent
+from test_v432_workshops import adventure, hero, intent
 from test_validate_runtime import Fixture, item_card, item_truth_card, line, set_item_truth_registry, sha, transaction
 from turn_context import build_context
 from v4_core import validate
@@ -120,6 +120,20 @@ class LevelUpTests(unittest.TestCase):
         submit(self.root, TX, self.request())
         self.assertIn("- HP (current / max): 10 / 17", self.read(SHEET))
 
+    def test_transferred_hero_keeps_wounds_through_replacement_and_level_up(self):
+        self.start()
+        incoming = hero("pc-02", "Вера")
+        incoming["fields"]["Imported HP (current / max)"] = "3 / 10"
+        replacement = intent(validate(self.root), "character-replace", {"retire": "pc-01", "hero": incoming})
+        submit(self.root, TX, replacement)
+        sheet = "characters/pc-02.md"
+        self.assertIn("- HP (current / max): 5 / 12\n", self.read(sheet))
+        request = self.request(actor="pc-02")
+        change = preview(self.root, request)["level_up"]
+        self.assertEqual((change["before"]["missing_hp"], change["after"]["missing_hp"]), (7, 7))
+        submit(self.root, "00000008", request)
+        self.assertIn("- HP (current / max): 13 / 20\n", self.read(sheet))
+
     def test_unsupported_actor_stage_status_and_pending_candidate(self):
         for stage in ("new", "playing", "playable", "next-candidate", "complete"):
             with self.subTest(stage=stage):
@@ -147,6 +161,7 @@ class LevelUpTests(unittest.TestCase):
                         {"rules_max_hp": 0}, {"rules_max_hp": 10}, {"rules_max_hp": 999999},
                         {"rules_max_hp": True}, {"fields": {"Base max HP": "100"}},
                         {"fields": {"Proficiency bonus": "9"}}, {"fields": {"XP": "300"}},
+                        {"fields": {"Imported HP (current / max)": "12 / 12"}},
                         {"fields": {"GP": "99"}}, {"fields": {"Award": "none"}},
                         {"fields": {"Skills": "Магия\n- GP: 999"}}, {"new_features": ["- Reward marker ID: hero"]},
                         {"new_features": ["Дар\n## Currency"]}, {"new_features": ["Дар", "Дар"]}):

@@ -6,6 +6,7 @@ from test_validate_runtime import (Fixture, NOW, PYTEST_ID, item_card, item_trut
                                    line, set_item_truth_registry, sha)
 from v4_core import validate
 from workshop_character import build_character
+from workshop_render import preview, submit
 
 
 def hero_fields(name="Астра") -> dict[str, str]:
@@ -72,6 +73,41 @@ class CharacterWorkshopTests(unittest.TestCase):
                          "- AC: 15", "- Speed: 35", "- Initiative modifier: -2"):
             self.assertIn(expected, sheet.splitlines())
 
+    def test_import_keeps_missing_hp_after_equipment_and_replay(self):
+        fields = {**hero_fields(), "Imported HP (current / max)": "7 / 12", "Temporary HP": "3"}
+        inventory = item_card("ring", stackable=False, equippable=True, slot="ring", category="accessory",
+                              modifiers="max-hp=+4")
+        hero = {"actor": "pc-01", "fields": fields,
+                "sections": {"Inventory": inventory, "Equipment": "- Equipped: ring | slot: ring"}}
+        request = {"schema_version": 1, "reason": "Перенос развития",
+                   "expected_configuration_revision": 1, "expected_save_revision": 2,
+                   "transition": {"kind": "characters-approve"},
+                   "mutations": [{"op": "characters-approve", "approved": False, "heroes": [hero]}]}
+        path = self.root / "characters/pc-01.md"
+        self.assertEqual(preview(self.root, request)["workflow_stage"], "await-story")
+        self.assertFalse(path.exists())
+        request["mutations"][0]["approved"] = True
+        submit(self.root, "00000003", request)
+        sheet = path.read_text("utf-8")
+        self.assertIn("- HP (current / max): 11 / 16\n", sheet)
+        self.assertIn("- Temporary HP: 3\n", sheet)
+        self.assertNotIn("Imported HP", sheet)
+        self.assertEqual(fields["Imported HP (current / max)"], "7 / 12")
+        self.assertTrue(submit(self.root, "00000003", request)["replayed"])
+        self.assertEqual(path.read_text("utf-8"), sheet)
+        self.assertEqual(validate(self.root)["save_revision"], 3)
+
+    def test_import_rejects_invalid_or_unrepresentable_missing_hp(self):
+        sections = {"Inventory": item_card("ring", stackable=False, equippable=True, slot="ring",
+                                           category="accessory", modifiers="max-hp=-3"),
+                    "Equipment": "- Equipped: ring | slot: ring"}
+        for raw in ("-1 / 9", "0 / 0", "10 / 9", "0 / 10", "09 / 9", "9/9", "0 / " + "9" * 5000):
+            with self.subTest(raw=raw[:20]), self.assertRaises(ValidationError):
+                self.sheet(fields={**hero_fields(), "Imported HP (current / max)": raw}, sections=sections)
+        sheet = self.sheet(fields={**hero_fields(), "Imported HP (current / max)": "0 / 9"}, sections=sections)
+        self.assertIn("- HP (current / max): 0 / 9\n", sheet)
+        self.assertIn("- Character status: ready\n", sheet)
+
     def test_hidden_modifiers_use_only_registered_truth(self):
         masked = item_card("item-0001", stackable=False, equippable=True, slot="ring", category="accessory",
                            identification="unidentified", enchanted="unknown")
@@ -96,6 +132,7 @@ class CharacterWorkshopTests(unittest.TestCase):
                 self.sheet(fields={**hero_fields(), **extra})
         for body in ({"Awards": "none"}, {"Inventory Events": "none"}, {"Currency Events": "none"},
                      {"Metadata": "none"}, {"Features": "- Reward marker ID: test"},
+                     {"Resources": "- Imported HP (current / max): 1 / 12"},
                      {"Resources": "Сила\n## Inventory\n\nnone"}, {"Relationships": "- Event: подмена"},
                      {"Currency": "- GP: 1"}, {"Currency": "- GP: 20\n- GP: 20"}, {"Features": "- GP: 500"},
                      {"Inventory": item_card("arrow") + "\n### Item Truth Registry"},

@@ -140,6 +140,22 @@ class WorkshopTests(unittest.TestCase):
                 submit(self.root, "00000001", bad)
             self.assertEqual(self.files(), before)
 
+    def test_random_ability_methods_require_authority_before_lore(self):
+        state = self.start()
+        before = self.files()
+        for method in ("4d6 drop lowest", "3к6", "Случайная генерация", "random"):
+            with self.subTest(method=method):
+                agreed = initial()
+                agreed["fields"]["Ability score method"] = method
+                with self.assertRaisesRegex(ValidationError, "roll authority"):
+                    preview(self.root, intent(state, "campaign-initialize", agreed, False))
+                with self.assertRaisesRegex(ValidationError, "roll authority"):
+                    submit(self.root, "00000001", intent(state, "campaign-initialize", agreed))
+                self.assertEqual(self.files(), before)
+                agreed["fields"]["Roll authority"] = "Ведущий"
+                plan = preview(self.root, intent(state, "campaign-initialize", agreed, False))
+                self.assertEqual(plan["workflow_stage"], "await-lore")
+
     def test_reference_digest_and_conflicting_replay(self):
         state = self.start()
         ref = self.root / "references/rules.txt"

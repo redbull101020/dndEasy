@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from diagnostics import diagnose
-from runtime_model import WriterBusy
+from runtime_model import ValidationError, WriterBusy
 from state_commit import abort, apply_or_recover, begin, commit_intent, main, prepare, resolve_check
 from state_render import render
 from test_state_render import write_intent
@@ -131,6 +131,55 @@ class DiagnosisTests(unittest.TestCase):
         self.assertEqual(report["transaction_status"], "prepared")
         sheet.with_name("pc-01.md.tmp-v4").write_bytes(SECRET.encode())
         self.check("inspect-receipt", code="RECOVERY_BLOCKED")
+
+    def test_request_mismatch_blocks_diagnosis_recovery_and_replay(self):
+        self.start()
+        write_intent(self.game, TX, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+        render(self.root, TX)
+        prepare(self.root, self.folder)
+        for phase in ("prepared", "committed"):
+            for name in ("intent.json", "render.json", "proposal.json", "old/SAVE.md", "new/characters/pc-01.md"):
+                with self.subTest(phase=phase, name=name):
+                    path = self.folder / name
+                    original = path.read_bytes()
+                    path.write_bytes(b"{}" if name == "render.json" else original + b" ")
+                    before = self.tree()
+                    self.check("inspect-receipt", code="RECOVERY_BLOCKED")
+                    for recovery in (True, False):
+                        with self.assertRaises(ValidationError):
+                            apply_or_recover(self.root, self.folder, recovery=recovery)
+                    with self.assertRaises(ValidationError):
+                        commit_intent(self.root, TX)
+                    self.assertEqual(self.tree(), before)
+                    path.write_bytes(original)
+            result = apply_or_recover(self.root, self.folder)
+            self.assertEqual(result["save_revision"], 6)
+            self.assertEqual(result.get("replayed", False), phase == "committed")
+        self.check("bootstrap", None)
+
+    def test_legacy_proposal_without_intent_digest_is_still_bound_to_manifest(self):
+        self.start()
+        write_intent(self.game, TX)
+        render(self.root, TX)
+        for name in ("render.json", "intent.json"):
+            (self.folder / name).unlink()
+        prepare(self.root, self.folder)
+        path = self.folder / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        self.assertIsNone(manifest.pop("intent_sha256"))
+        path.write_bytes(json.dumps(manifest).encode())
+        proposal = self.folder / "proposal.json"
+        original = proposal.read_bytes()
+        for phase in ("prepared", "committed"):
+            proposal.write_bytes(json.dumps({**json.loads(original), "reason": SECRET}).encode())
+            self.check("inspect-receipt", code="RECOVERY_BLOCKED")
+            with self.assertRaisesRegex(ValidationError, "proposal changed"):
+                apply_or_recover(self.root, self.folder)
+            proposal.write_bytes(original)
+            result = apply_or_recover(self.root, self.folder)
+            self.assertEqual(result["save_revision"], 6)
+            self.assertEqual(result.get("replayed", False), phase == "committed")
+        self.check("bootstrap", None)
 
     def test_changed_committed_receipt_is_found_without_explicit_id(self):
         self.start()

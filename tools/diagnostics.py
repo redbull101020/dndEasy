@@ -7,11 +7,11 @@ from pathlib import Path
 from runtime_model import (STAGES, ValidationError, WriterBusy, canonical_number, field,
                            pause_action, require)
 from state_commit import (_application_plan, _cancellation_plan, _check_roll_recovery,
-                          _manifest_bytes, _preparation_plan, _verify_prepared_rolls, request_digest)
+                          _manifest_bytes, _preparation_plan, _verified_cancellation, _verify_committed_package)
 from transaction_checks import TX_ID, validate_rolls
-from transaction_rules import check_receipt_save, recorded_rolls, roll_publication_plan, save_sections
+from transaction_rules import roll_publication_plan, save_sections
 from transaction_store import (ABORT_LIMIT, JSON_LIMIT, MANIFEST_LIMIT, STATUS_LIMIT, digest,
-                               load_json, load_proposal, pending_write, prepared_manifest, read_bounded,
+                               load_json, pending_write, prepared_manifest, read_bounded,
                                read_existing, read_json, read_status, transaction_folder,
                                tx_path, writer_lock)
 from v4_core import _safe_path, validate
@@ -37,7 +37,7 @@ def _position(root: Path) -> tuple[dict, dict]:
     return public, {**public, "campaign_id": field(meta, "Campaign ID", "SAVE.md"), "save_hash": digest(save)}
 
 
-def _check_cancel(root: Path, folder: Path, status: str | None) -> None:
+def _check_pending_cancel(root: Path, folder: Path, status: str | None) -> None:
     path = tx_path(root, folder, "abort.json")
     temp = tx_path(root, folder, "abort.json.tmp-v4")
     require(path.exists() != temp.exists() and not tx_path(root, folder, "manifest.json").exists(),
@@ -47,11 +47,6 @@ def _check_cancel(root: Path, folder: Path, status: str | None) -> None:
     validate_rolls(cancellation.get("rolls"))
     reason = cancellation.get("reason")
     require(isinstance(reason, str) and reason.strip() and len(reason) <= 1000, "Bad cancellation")
-    if status == "aborted":
-        record = recorded_rolls(root, folder)
-        require(path.exists() and cancellation == {"reason": reason, "rolls": record["rolls"] if record else []},
-                "Cancellation mismatch")
-        return
     expected = _cancellation_plan(root, folder, status, reason)
     require(raw == (json.dumps(expected, ensure_ascii=False, sort_keys=True) + "\n").encode(),
             "Incomplete cancellation")
@@ -62,11 +57,8 @@ def _check_cancel(root: Path, folder: Path, status: str | None) -> None:
 def _check_commit(root: Path, folder: Path, position: dict, history: dict) -> None:
     # This optional audit is deliberately stricter than a normal turn. Verify
     # receipts against their own saved revisions, not the most recent sheet.
-    require(not any(tx_path(root, folder, name).exists() for name in ("abort.json", "abort.json.tmp-v4")),
-            "Conflicting cancellation")
     manifest = prepared_manifest(root, folder)
-    _verify_prepared_rolls(root, folder, manifest)
-    check_receipt_save(root, folder, manifest)
+    _verify_committed_package(root, folder, manifest)
     receipt = manifest["candidate"]
     revision = receipt["save_revision"]
     require(revision <= position["save_revision"] and revision not in history and
@@ -80,13 +72,6 @@ def _check_commit(root: Path, folder: Path, position: dict, history: dict) -> No
     if revision + 1 in history:
         require(pair["new"] == history[revision + 1]["old"], "Broken save chain")
     history[revision] = pair
-    require(load_proposal(root, folder) == manifest["proposal"], "Proposal mismatch")
-    require(request_digest(root, folder, list(manifest["files"])) == manifest.get("intent_sha256"),
-            "Request mismatch")
-    for target, versions in manifest["files"].items():
-        for version, expected in versions.items():
-            raw = read_existing(root, f"transactions/{folder.name}/{version}/{target}")
-            require(digest(raw) == expected, "Damaged transaction copy")
 
 
 def _check_preparing(root: Path, folder: Path) -> None:
@@ -142,15 +127,12 @@ def _draft(root: Path, folder: Path, state: dict, rolled: bool) -> dict:
 
 def _pending(root: Path, folder: Path, status: str | None, state: dict | None) -> dict:
     if any(tx_path(root, folder, name).exists() for name in ("abort.json", "abort.json.tmp-v4")):
-        _check_cancel(root, folder, status)
+        _check_pending_cancel(root, folder, status)
         return _advice("retry-abort", "Повторите abort с тем же номером и первоначальной причиной.")
     temp = tx_path(root, folder, "status.tmp-v4")
     writing = read_bounded(temp, STATUS_LIMIT) if temp.exists() else None
     if status == "prepared":
         _application_plan(root, folder, recovery=True)
-        manifest = prepared_manifest(root, folder)
-        require(request_digest(root, folder, list(manifest["files"])) == manifest.get("intent_sha256"),
-                "Prepared request changed")
     elif status == "preparing" or writing == b"preparing\n":
         _check_preparing(root, folder)
     else:
@@ -182,12 +164,10 @@ def _inspect(root: Path, identifier: str | None, report: dict) -> dict:
         report["transaction_status"] = status or "open"
         if path.name == identifier:
             selected = status or "open"
-        if status in {"committed", "aborted"}:
-            require(not tx_path(root, folder, "status.tmp-v4").exists(), "Unexpected pending status")
         if status == "committed":
             _check_commit(root, folder, position, history)
         elif status == "aborted":
-            _check_cancel(root, folder, status)
+            _verified_cancellation(root, folder)
         else:
             pending.append((folder, status))
     report.update(transaction=identifier, transaction_status=selected)

@@ -5,10 +5,14 @@ import json
 import multiprocessing
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import state_commit as commit
 import transaction_store as store
+import turn_context
+import validate_runtime
+import workshop_render
 from test_state_render import write_intent
 from test_validate_runtime import Fixture
 from v4_core import REVIEWED_OPERATIONAL_SHA256, ValidationError, validate
@@ -157,6 +161,37 @@ class WriterTests(unittest.TestCase):
                          ("WRITER_BUSY", TX, "retry-same-request"))
         self.assertFalse(self.tx.exists())
         self.assertEqual(validate(self.root)["save_revision"], 5)
+
+    def test_context_holds_one_revision_from_validation_through_projection(self):
+        real_validate = turn_context.validate
+
+        def during_read(*args, **kwargs):
+            result = real_validate(*args, **kwargs)
+            # A second writer attempts a real edit between validation and reading SAVE.md.
+            with ThreadPoolExecutor(max_workers=1) as worker, patch.object(store, "WRITER_TIMEOUT", 0):
+                with self.assertRaises(store.WriterBusy):
+                    worker.submit(commit.begin, self.root, TX).result(timeout=10)
+            return result
+
+        for profile in ("bootstrap", "turn", "source"):
+            with self.subTest(profile=profile), patch.object(turn_context, "validate", during_read):
+                kwargs = {"source_type": "save", "section": "document"} if profile == "source" else {}
+                view = turn_context.build_context(self.root, profile, expected_save_revision=5, **kwargs)
+                self.assertEqual(view["save_revision"], 5)
+                self.assertFalse(self.tx.exists())
+        self.assertEqual(commit.begin(self.root, TX)["status"], "open")
+
+    def test_preview_and_validation_wait_for_the_current_writer(self):
+        errors = io.StringIO()
+        with (patch.object(store, "WRITER_TIMEOUT", 0),
+              patch.object(store, "_try_lock", side_effect=PermissionError(13, "busy")),
+              patch("sys.argv", ["validate_runtime", "--root", str(self.root)]),
+              redirect_stderr(errors)):
+            with self.assertRaises(store.WriterBusy):
+                workshop_render.preview(self.root, {})
+            self.assertEqual(validate_runtime.main(), 1)
+        self.assertEqual(json.loads(errors.getvalue())["code"], "WRITER_BUSY")
+        self.assertFalse(self.tx.exists())
 
     def test_lock_is_local_reentrant_and_allows_validation(self):
         other = Fixture("playing")

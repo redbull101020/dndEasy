@@ -16,6 +16,7 @@ import json
 import sys
 from pathlib import Path
 
+from transaction_store import writer_lock
 from v4_core import ValidationError, validate
 
 
@@ -25,7 +26,8 @@ def main() -> int:
     parser.add_argument("--turn", action="store_true")
     arguments = parser.parse_args()
     try:
-        result = validate(arguments.root, turn=arguments.turn)
+        with writer_lock(arguments.root):
+            result = validate(arguments.root, turn=arguments.turn)
     except (ValidationError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
             OverflowError, RecursionError) as error:
         return failure(error, operation="validate_runtime")

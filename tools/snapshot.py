@@ -21,9 +21,9 @@ import tempfile
 from pathlib import Path
 
 from build_release import PACKAGE_FILES
-from state_commit import _verify_prepared_rolls
-from transaction_rules import check_receipt_save, recorded_rolls
-from transaction_store import (ABORT_LIMIT, MANIFEST_LIMIT, iter_transaction_statuses, operation_status,
+from state_commit import _verified_cancellation, _verify_prepared_package
+from transaction_rules import check_receipt_save
+from transaction_store import (MANIFEST_LIMIT, iter_transaction_statuses, operation_status,
                                prepared_manifest, read_bounded, read_json, tx_path, writer_lock)
 from turn_context import assert_bootstrap_available, campaign_sections
 from v4_core import BASE_DIRS, ValidationError, _safe_path, allowed_target, field, require, validate
@@ -110,7 +110,6 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
         if status == "committed":
             receipt = prepared_manifest(root, folder)
             prefix = f"transactions/{folder.name}/"
-            _verify_prepared_rolls(root, folder, receipt)
             if state is not None:
                 # Compare historical receipts with the validated campaign, never with
                 # an untrusted index. Earlier commits remain replayable after upgrades.
@@ -130,12 +129,9 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
                 for version, expected in versions.items():
                     require(hashes.get(prefix + version + "/" + target) == expected,
                             f"Changed transaction copy: {folder.name}/{version}/{target}")
+            _verify_prepared_package(root, folder, receipt)
         else:
-            record = recorded_rolls(root, folder)
-            cancellation = read_json(tx_path(root, folder, "abort.json"), ABORT_LIMIT)
-            require(not tx_path(root, folder, "manifest.json").exists() and
-                    cancellation["rolls"] == (record["rolls"] if record else []),
-                    f"Inconsistent cancellation record: {folder.name}")
+            _verified_cancellation(root, folder)
     if state is not None:
         # A legacy history may start late or have gaps. Compare only known neighbours.
         for revision, pair in history.items():

@@ -1,6 +1,7 @@
-"""Build a newly approved, full-HP character without writing campaign data.
+"""Build a newly approved character without writing campaign data.
 
 Callers supply the template's non-derived fields and optional section bodies.
+Only an explicit transfer of prior HP carries wounds into the new sheet.
 An unidentified item must already have a matching Item Truth in SAVE.md.
 The caller validates the entire candidate party before committing the sheet.
 """
@@ -18,6 +19,7 @@ from v4_core import (CHARACTER_SECTIONS, MODIFIER_KEYS, PLAYER_CHARACTER_HP_BONU
 
 
 TEMPLATE = "workshops/CHARACTER_TEMPLATE.md"
+IMPORTED_HP = "Imported HP (current / max)"
 SECTIONS = frozenset({
     "Resources", "Conditions and Effects", "Equipment", "Inventory", "Currency", "Features", "Relationships",
 })
@@ -37,6 +39,17 @@ OPTIONAL_FIELDS = frozenset({
     "Spell save DC", "Spell attack bonus", "Spell slots", "Cantrips", "Known/prepared spells", "Concentration",
 })
 FIELD_LINE = re.compile(r"(?m)^- ([^:\n]+): .*$")
+
+
+def _current_hp(maximum: int, imported: str | None, relative: str) -> int:
+    if imported is None:
+        return maximum
+    match = re.fullmatch(r"([0-9]+) / ([0-9]+)", imported)
+    require(match, f"Invalid {IMPORTED_HP}: {relative}")
+    current, prior_max = (canonical_number(value, IMPORTED_HP, relative) for value in match.groups())
+    missing = prior_max - current
+    require(prior_max > 0 and 0 <= missing <= maximum, f"Cannot preserve imported missing HP: {relative}")
+    return maximum - missing
 
 
 def _currency(body: str, opening: str) -> str:
@@ -104,7 +117,7 @@ def build_character(root: Path, actor: str, campaign_id: str, updated_at: str, s
     relative = f"characters/{actor}.md"
     require(isinstance(updated_at, str) and len(updated_at.splitlines()) == 1, "Invalid character timestamp")
     timestamp(updated_at, "Updated at", relative)
-    require(isinstance(fields, dict) and fields.keys() <= REQUIRED_FIELDS | OPTIONAL_FIELDS,
+    require(isinstance(fields, dict) and fields.keys() <= REQUIRED_FIELDS | OPTIONAL_FIELDS | {IMPORTED_HP},
             "Unexpected or derived new character field")
     missing = REQUIRED_FIELDS - fields.keys()
     require(not missing, "Missing new character fields: " + ", ".join(sorted(missing)))
@@ -121,7 +134,7 @@ def build_character(root: Path, actor: str, campaign_id: str, updated_at: str, s
     require(digest(raw) == REVIEWED_OPERATIONAL_SHA256[TEMPLATE], "Character template fingerprint mismatch")
     template = raw.decode("utf-8").replace("# Character pc-01\n", f"# Character {actor}\n", 1)
     reserved = set(FIELD_LINE.findall(template)) | {"Reward marker ID", "Award", "Event", "Effect Event"}
-    _check_sections(sections, reserved)
+    _check_sections(sections, reserved | {IMPORTED_HP})
     totals, truths = _modifiers(root, sections, relative)
     bonus = PLAYER_CHARACTER_HP_BONUS_PER_LEVEL * level
     base_hp = canonical_number(fields["Rules max HP"], "Rules max HP", relative, maximum=1_000_000) + bonus
@@ -129,10 +142,11 @@ def build_character(root: Path, actor: str, campaign_id: str, updated_at: str, s
     values = dict.fromkeys(OPTIONAL_FIELDS, "none")
     values.update({"XP": "0", "Temporary HP": "0", "Exhaustion": "0"})
     values.update(fields)
+    current = _current_hp(hp, values.pop(IMPORTED_HP, None), relative)
     values.update({"Campaign ID": campaign_id, "Character ID": actor, "Character revision": "1",
                    "Character status": "ready", "Updated at": updated_at,
                    "Player character HP bonus": str(bonus), "Base max HP": str(base_hp),
-                   "HP (current / max)": f"{hp} / {hp}"})
+                   "HP (current / max)": f"{current} / {hp}"})
     for label, key in BASE_FIELDS.items():
         base = fields["Base " + (label.lower() if key in {"initiative", "speed"} else label)]
         require(re.fullmatch(r"[+-]?[0-9]{1,9}", base), f"Invalid base statistic: {label}")

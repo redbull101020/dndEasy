@@ -18,6 +18,7 @@ import re
 import sys
 from pathlib import Path
 
+from transaction_store import serialized_writer
 from v4_core import (
     ADVENTURE_SECTIONS,
     CAMPAIGN_SECTIONS,
@@ -668,6 +669,8 @@ def assert_bootstrap_available(root: Path, candidate: dict, overlays: dict[str, 
                           include_diagnostics=False)
 
 
+# Validation and projection reread the same documents. Keep one revision for both.
+@serialized_writer
 def build_context(root: Path, profile: str, *, actor: str | None = None, item: str | None = None,
                   source_type: str | None = None, section: str | None = None,
                   known_configuration_revision: int | None = None,

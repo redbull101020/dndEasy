@@ -1,4 +1,6 @@
-# Инструменты V4.3 Alpha 3
+# Инструменты V4.3 Beta 1
+
+Команды `turn_context`, `validate_runtime` и `state_render --preview` используют ту же блокировку, что и запись. Это сохраняет одну ревизию на всё время чтения. При `WRITER_BUSY` повторите запрос после завершения конкурирующей операции. Если изменилась ревизия, заново получите `bootstrap` и согласуйте обновлённый черновик.
 
 ## Диагностика после сбоя
 
@@ -48,7 +50,7 @@ python -I -B -S -X utf8 trusted.py state_commit diagnose 00000007
 |---|---|
 | `campaign-initialize` | В `fields` укажите начальные настройки из руководства координатора. Для локального источника укажите `local: references/…`. Программа вычислит SHA-256 и создаст ID кампании. |
 | `lore-approve` | `introduction`, `constants`, `history`, `locations`, `spoilers`. |
-| `characters-approve` | Один или несколько `heroes` с `actor`, `fields` и при необходимости `sections`. Укажите исходные характеристики по шаблону, `Rules max HP` и `Opening GP`. Программа вычислит бонус и полные HP, применит экипировку и обновит состав. |
+| `characters-approve` | Один или несколько `heroes` с `actor`, `fields` и при необходимости `sections`. Укажите исходные характеристики по шаблону, `Rules max HP` и `Opening GP`. Для переноса развития укажите в `fields` исходные `"Imported HP (current / max)": "7 / 12"`. После бонуса и экипировки программа вычтет пять недостающих HP. Без этого поля герой начинает с полными HP. При замене героя действует тот же порядок. |
 | `story-approve` | `introduction`, `goal`, `target_level`, 5–10 строк `beats`, `endings`, `spoilers`. После согласования каркаса `await-story` направляет к созданию приключения. |
 | `adventure-approve` | `introduction`, `objective`, `pressure`, `difficulty`, `success`, `failure`, `abandon`, `scenario` и `participants`. Для каждого `actor` задайте все три исхода с `description`, `gp`, `xp` и при необходимости `items` и `markers`. Карточки `reward_items` без количества и скрытые `reward_truths` описывают будущую награду. Выдача происходит при закрытии. |
 | `settings-finalize` | В `fields` только оставшиеся поля со значением `not-set`, отдельно `house_rules`, `rulings` и `scene` с `location` и `situation`. Активирует `0001`. |
