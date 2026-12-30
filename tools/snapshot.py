@@ -32,6 +32,7 @@ INDEX = "SNAPSHOT.json"
 INDEX_LIMIT = 32 * 1024 * 1024
 ROOT_DATA = {"CAMPAIGN.md", "SAVE.md", "LORE.md", "CAMPAIGN_STORY.md"}
 DATA_DIRS = {"adventures", "characters", "journal", "transactions"}
+ROOT_NAMES = {name.casefold(): name for name in ROOT_DATA | DATA_DIRS}
 TX_DIRECTORY = re.compile(r"transactions/[0-9]{8}(?:/(?:new|old)(?:/(?:adventures|characters))?)?")
 
 
@@ -64,11 +65,16 @@ def _files(root: Path, *, snapshot: bool, directory: str = ""):
     """Enumerate from the filesystem using a fixed grammar, never using paths from the index."""
     for entry in (root / directory).iterdir():
         name = entry.relative_to(root).as_posix()
-        if not directory and name not in ROOT_DATA | DATA_DIRS:
-            if name == INDEX and snapshot:
+        if not directory:
+            # Fixed-path validation can succeed with different casing on Windows.
+            # Reject such entries instead of silently omitting them from both scans.
+            canonical = ROOT_NAMES.get(name.casefold())
+            if canonical is None:
+                if name == INDEX and snapshot:
+                    continue
+                require(not snapshot and not name.endswith(".tmp-v4"), f"Unexpected snapshot entry: {name}")
                 continue
-            require(not snapshot and not name.endswith(".tmp-v4"), f"Unexpected snapshot entry: {name}")
-            continue
+            require(name == canonical, f"Incorrect campaign path case: {name}, expected {canonical}")
         if name in DATA_DIRS or TX_DIRECTORY.fullmatch(name):
             _safe_path(root, name, directory=True)
             yield from _files(root, snapshot=snapshot, directory=name)

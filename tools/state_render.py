@@ -34,7 +34,7 @@ from transaction_rules import (
     validate_inventory_operation,
     write_durable,
 )
-from transaction_store import load_json, read_bounded, read_json, read_status, tx_path
+from transaction_store import load_json, operation_status, read_bounded, read_json, tx_path
 from v4_core import (
     ADVENTURE_SECTIONS,
     CHARACTER_ID,
@@ -1129,7 +1129,7 @@ def build_candidate(root: Path, folder: Path, intent: dict, save_text: str, stag
 
 def render(root: Path, transaction_id: str) -> dict[str, object]:
     folder = transaction_folder(root, transaction_id)
-    if read_status(root, folder) not in {None, "rolled"}:
+    if operation_status(root, folder) not in {None, "rolled"}:
         raise ValidationError("Renderer may only update an open or rolled transaction")
     intent, intent_raw = load_intent(root, folder)
     intent_hash = sha256(intent_raw)

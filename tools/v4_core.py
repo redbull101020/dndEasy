@@ -25,11 +25,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/cli_errors.py": "b3584e8416ef61f19dde792ba9f9f5a8b34ee237ecb11912dbf7b62763e9b5f2",
     "tools/runtime_model.py": "b129a01dbdd6917a98909f10ef5305d8d08c2993f32d378c6dd815e8e314d7ec",
     "tools/protocol.py": "b2df1c43f83bfd5e992343117793abedf09c6fa808e7325c1e74da36c5d53b5c",
-    "tools/snapshot.py": "afeb3b7cc4f8b95b427cca5826c5635e086b188f43f19360a5efab9f155a13e9",
-    "tools/transaction_store.py": "be764c2bcb54bb22260e6db07b779ac2d842a8d3524c4cc3e2be726698c7460c",
-    "tools/transaction_rules.py": "f32f399df1a59af6817199af20a61b7da9dba8b528708e2fafdf8626d06a05dc",
+    "tools/snapshot.py": "dbc1427443b0cd81e9b34920a84ec5faf3abe6befdfb3b703c83b626d0259fc1",
+    "tools/transaction_store.py": "306a77779cc5d683f00e036ef92787baf0c88a7775bde77f962b07c93e380dcf",
+    "tools/transaction_rules.py": "3ca84366530dea214490cfccd7e3c4bb69845a68bae9d9d1ba7237ae196e9f5c",
     "tools/transaction_checks.py": "1ba101ae404f1270074da788cc2c440ec1fc3d1c85fa4c7da38ba2d1e9647119",
-    "AGENTS.md": "93c50deddc1c6fb404a101a646cca5a9680456faf850843052ca9874d031ce88",
+    "AGENTS.md": "dc7f4c78932603712837ab72957507c8b8466cdf94f5b03c460e3fe585a92c26",
     "PROJECT_INSTRUCTIONS.md": "2b28577a092f6567ea16c3e244eea13d2445924f141742fc3007ca9f809ef6e1",
     "workshops/COORDINATOR_GUIDE.md": "9c4e7b1210395563af5a33c6f96a4b4ef4794f974b8e77e569c7d4169db4cc3c",
     "workshops/LORE_GUIDE.md": "e70002f828c97d170406bd29e537823307fedc39c4dcc4781b57d295df270bfd",
@@ -40,11 +40,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "ac1bfe4353c777194d199bea392d93a99c2564537252546d054d9459521dc2e8",
-    "tools/state_render.py": "a4a1a04e3005b559dc57d33e12c3e07eec8de56f95bc84f2255a3256ac11ce85",
-    "tools/turn_context.py": "85004b17055f2fe5b16ea1f8b1a59ad9d40116a5d681cfd3cfb7fc7dce083b27",
+    "tools/state_commit.py": "143683aeac467ad0b91bb9c7d142a373b69aa5d05d04a271eb7bc4228f408c84",
+    "tools/state_render.py": "00646c58916e4cc2a01a0121a9e4cade39963628f2010316200d99a4ef683d0f",
+    "tools/turn_context.py": "b0e4a3ee7a66be2a75ab046b0b32b74240846a9cc85605db9a7e5b414be2cb5f",
     "tools/validate_runtime.py": "c6c417015f0d5c24de1543e1696f6d86994c1978d7c41dd37f3c5c430b8c20a0",
-    "tools/build_release.py": "1da565382d5fac91511bedc8e1212740b6eeff7af8c783213fa7051785f28521",
+    "tools/build_release.py": "01e5fcf17940e434d5a9b5e58d6dd52b9682cf5e9031be3cad7edb8fdde6dbe7",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -778,6 +778,7 @@ def _validate_character(text: str, character_id: str, campaign_id: str, revision
     return {"id": character_id, "status": status, "name": name, "controller": controller,
             "level": level, "gp": gold, "xp": xp, "opening_gp": opening_gp,
             "currency_events": events, "awards": awards, "items": items, "equipment": equipment,
+            "reward_markers": set(reward_markers(sections["Features"])),
             "inventory_events": item_events, "base_values": base_values}
 
 
@@ -957,6 +958,50 @@ def _load_roster(root, overlay, save, save_rev, campaign_id, item_truths, item_e
             characters[character_id] = _validate_character(data.decode("utf-8"), character_id, campaign_id, revision,
                                                            item_truths, item_effect_events)
     return characters
+
+
+def reward_markers(features: str) -> list[str]:
+    return re.findall(r"(?m)^- Reward marker ID: ([a-z0-9-]+)$", features)
+
+
+def check_reward_truth(item_id: str, existing: dict, reward: dict) -> None:
+    require(item_truth_definition(existing) == item_truth_definition(reward) and
+            existing["knowledge"] == reward["knowledge"],
+            f"Adventure reward conflicts with registered Item Truth: {item_id}")
+
+
+def _preflight_rewards(adventure, characters, item_truths, item_effect_events) -> None:
+    """Test each possible payout independently before play starts."""
+    for outcome in ("success", "failure", "abandon"):
+        inventories = {}
+        truths = dict(item_truths)
+        for actor in adventure["participants"]:
+            sheet = characters[actor]
+            grant = adventure["grants"][outcome, actor]
+            label = f"{adventure['id']}/{outcome}/{actor}"
+            require(sheet["xp"] is not None or grant["xp"] == 0, f"Milestone character cannot receive XP: {label}")
+            require((sheet["xp"] or 0) + grant["xp"] <= 1_000_000_000, f"XP reward exceeds limit: {label}")
+            require(sheet["gp"] + grant["gp"] <= 1_000_000_000, f"GP reward exceeds limit: {label}")
+            require(sheet["reward_markers"].isdisjoint(grant["markers"]), f"Duplicate reward marker: {label}")
+            if not grant["items"]:
+                continue
+            items = inventories[actor] = dict(sheet["items"])
+            for item_id, quantity in grant["items"].items():
+                reward = adventure["reward_items"][item_id]
+                if item_id in adventure["reward_truths"]:
+                    truth = adventure["reward_truths"][item_id]
+                    if item_id in truths:
+                        check_reward_truth(item_id, truths[item_id], truth)
+                    else:
+                        truths[item_id] = truth
+                if item_id in items:
+                    require(item_definition(items[item_id]) == reward, f"Reward stack mismatch: {label}/{item_id}")
+                    quantity += items[item_id]["quantity"]
+                require(quantity <= 1_000_000_000, f"Reward stack exceeds limit: {label}/{item_id}")
+                items[item_id] = {**reward, "quantity": quantity}
+        if inventories:
+            projected = {actor: {"items": inventories.get(actor, sheet["items"])} for actor, sheet in characters.items()}
+            _validate_inventory_state(projected, truths, item_effect_events)
 
 
 def _validate_inventory_state(characters, item_truths, item_effect_events) -> None:
@@ -1171,6 +1216,9 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
                 adventure_details[adventure_id] = _validate_adventure(
                     data.decode("utf-8"), adventure_id, campaign_id, characters, save_rev,
                     in_progress=stage == "playing" and label == "Active adventure")
+                # Already playing campaigns only need to settle the actual outcome at close.
+                if stage != "playing":
+                    _preflight_rewards(adventure_details[adventure_id], characters, item_truths, item_effect_events)
     if candidate != "none":
         require(stage in {"await-final-settings", "between-adventures"}, "Candidate is not valid at this stage")
         require(ready == target_size, "Party is not ready")

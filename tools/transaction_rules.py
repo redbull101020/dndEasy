@@ -13,10 +13,10 @@ from transaction_checks import (REROLL_TYPES, effect_available, expected_effect_
 from transaction_store import (JSON_LIMIT, digest, prepared_manifest, read_bounded, read_existing,
                                read_json, read_status, transaction_folder, tx_path, validate_roll_record, write_durable)
 from v4_core import (ADVENTURE_SECTIONS, CHARACTER_SECTIONS, SAVE_SECTIONS, ValidationError,
-                     _sections, catalog_definition, currency_events, field, format_item_grants,
+                     _sections, catalog_definition, check_reward_truth, currency_events, field, format_item_grants,
                      identified_projection, inventory_events, item_definition, item_truth_definition,
                      item_curse_status, parse_equipment, parse_item_effect_ledger, parse_item_truth_registry,
-                     parse_items, parse_reward_item_truths, reward_grants)
+                     parse_items, parse_reward_item_truths, reward_grants, reward_markers)
 
 
 def value(data: bytes, key: str) -> str:
@@ -63,6 +63,21 @@ def sheet_inventory(data: bytes, relative: str) -> tuple[dict[str, dict[str, obj
     return items, parse_equipment(sections["Equipment"], items, relative), inventory_events(sections["Inventory Events"], relative)
 
 
+def _check_inventory_scope(root: Path, overlays: dict[str, bytes], actors, *, closing: bool = False) -> None:
+    """Other sheets may change for independent reasons, but their inventories cannot."""
+    allowed = {f"characters/{actor}.md" for actor in actors}
+    for relative, new_data in overlays.items():
+        if not relative.startswith("characters/") or relative in allowed:
+            continue
+        old_data = read_existing(root, relative)
+        if old_data is None:
+            continue
+        if sheet_inventory(old_data, relative) != sheet_inventory(new_data, relative):
+            raise ValidationError(f"Unrelated inventory changed: {relative}")
+        if closing and sheet_sections(old_data, relative)["Awards"] != sheet_sections(new_data, relative)["Awards"]:
+            raise ValidationError(f"Unrelated Awards changed: {relative}")
+
+
 def save_sections(data: bytes) -> dict[str, str]:
     return _sections(data.decode("utf-8"), "Save", SAVE_SECTIONS, "SAVE.md")
 
@@ -107,6 +122,7 @@ def validate_identification_change(root: Path, folder: Path, overlays: dict[str,
         if after_truths[truth_id]["knowledge"] != expected_knowledge:
             raise ValidationError("Identification knowledge status mismatch")
     changed_owners = owner_ids if outcome == "success" else [actor]
+    _check_inventory_scope(root, overlays, changed_owners)
     expected_event = {"tx": folder.name, "op": f"identify-{outcome}", "item": item_id, "change": 0, "peer": None}
     for owner in changed_owners:
         relative = f"characters/{owner}.md"
@@ -218,6 +234,20 @@ def _roll_params(roll: dict) -> tuple[str, str, int, str]:
     return roll["expression"], roll["mode"], roll["dc"], roll.get("visibility", "public")
 
 
+def _is_rolled_consumption(mechanic: dict | None, record: dict) -> bool:
+    """The same actor can spend a consumable as the cost of a public check."""
+    if not mechanic or mechanic.get("type") != "inventory-change" or len(record["rolls"]) != 1:
+        return False
+    operations = mechanic.get("operations")
+    if not isinstance(operations, list) or len(operations) != 1:
+        return False
+    operation = validate_inventory_operation(operations[0])
+    check = record["checks"][0]
+    return (check["type"] == "check" and record["rolls"][0].get("visibility", "public") == "public"
+            and operation["op"] == "use" and operation["quantity_change"] < 0
+            and operation["actor"] == check["actor"])
+
+
 def _reroll_context(root: Path, origin: str, actor: str | None, resolution: str | None,
                     check_type: str | None, params: tuple[str, str, int, str] | None) -> tuple[int, int, str, str]:
     if (not isinstance(origin, str) or re.fullmatch(r"[0-9]{8}", origin) is None or
@@ -242,7 +272,7 @@ def _reroll_context(root: Path, origin: str, actor: str | None, resolution: str 
             roll.get("visibility", "public") != "public"):
         raise ValidationError("Reroll requires the original public actor and resolution")
     origin_mechanic = manifest["proposal"].get("mechanic")
-    if check["type"] == "check" and origin_mechanic is None:
+    if check["type"] == "check" and (origin_mechanic is None or _is_rolled_consumption(origin_mechanic, record)):
         expected_type = "paid-reroll"
     elif (check["type"] == "item-identification" and origin_mechanic and
           origin_mechanic.get("type") == "item-identification" and origin_mechanic.get("mode") == "check" and
@@ -354,8 +384,9 @@ def validate_triggered_inventory_operations(root: Path, folder: Path, overlays: 
                 raise ValidationError("Triggered inventory quantity does not match operations")
             if item_id in before_items and item_id in after_items:
                 before_definition, after_definition = item_definition(before_items[item_id]), item_definition(after_items[item_id])
-                before_definition.pop("curse_status", None)
-                after_definition.pop("curse_status", None)
+                if item_id in deltas and item_id in after_truths:
+                    before_definition.pop("curse_status", None)
+                    after_definition.pop("curse_status", None)
                 if before_definition != after_definition:
                     raise ValidationError("Triggered inventory operation changed an existing definition")
             if after_quantity == 0 and item_id in after_items:
@@ -398,7 +429,7 @@ def _verified_audit(root: Path, folder: Path, proposal: dict, next_save: bytes) 
         raise ValidationError("Missing or inconsistent durable roll record")
     _check_roll_baseline(root, record)
     mechanic = proposal.get("mechanic", {})
-    kind = mechanic.get("type", "check")
+    kind = "check" if _is_rolled_consumption(mechanic, record) else mechanic.get("type", "check")
     for check, roll in zip(record["checks"], record["rolls"]):
         if (kind != check["type"] or check["origin_transaction"] != mechanic.get("origin_transaction") or
                 (kind != "check" and (mechanic.get("actor"), mechanic.get("resolution")) !=
@@ -651,6 +682,7 @@ def _check_item_effect(context: MechanicContext) -> None:
         raise ValidationError("Item effect lacks its triggering inventory operation")
     if trigger not in trigger_matches and operations:
         raise ValidationError("Non-inventory item trigger cannot carry inventory operations")
+    _check_inventory_scope(root, overlays, {actor} | {operation["actor"] for operation in operations})
     actor_relative = f"characters/{actor}.md"
     if actor_relative not in overlays:
         raise ValidationError("Item effect must update the affected character sheet")
@@ -674,6 +706,8 @@ def _check_item_effect(context: MechanicContext) -> None:
                                                          trigger, "active", resolution, roll_id))
     if after_events != before_events + expected_new_events:
         raise ValidationError("Item Effect Ledger does not match the triggered effect")
+    if not operations:
+        check_curse_projection(actor_relative, old_character, overlays[actor_relative], item_id, truth, after_events)
     if not effect_available(effect, item_id, actor, before_events):
         raise ValidationError("Item effect frequency forbids another trigger")
     expected_transition = {"actor": actor, "item": item_id, "item-effect": effect_id, "trigger": trigger,
@@ -782,6 +816,7 @@ def _check_inventory_change(context: MechanicContext) -> None:
                for candidate in operations) != 1:
             raise ValidationError("Inventory transfer is not atomic")
     actors = {operation["actor"] for operation in operations}
+    _check_inventory_scope(root, overlays, actors)
     for actor in actors:
         relative = f"characters/{actor}.md"
         old_data = read_existing(root, relative)
@@ -899,6 +934,7 @@ def _check_adventure_close(context: MechanicContext) -> None:
     scenario = _sections(scenario_bytes.decode("utf-8"), f"Adventure {adventure_id}",
                          ADVENTURE_SECTIONS, f"adventures/{adventure_id}.md")
     participants = [item.strip() for item in field(scenario["Metadata"], "Participants", f"adventures/{adventure_id}.md").split(",")]
+    _check_inventory_scope(root, overlays, participants, closing=True)
     grants = reward_grants(scenario["Rewards"], participants, f"adventures/{adventure_id}.md")
     reward_items = parse_items(scenario["Reward Items"], f"adventures/{adventure_id}.md", reward=True)
     reward_truths = parse_reward_item_truths(scenario["Reward Item Truths"], f"adventures/{adventure_id}.md")
@@ -906,9 +942,11 @@ def _check_adventure_close(context: MechanicContext) -> None:
     granted_truth_ids = {item_id for character_id in participants
                          for item_id in grants[(result, character_id)]["items"] if item_id in reward_truths}
     expected_new_truth_ids = granted_truth_ids - set(before_truths)
-    if set(after_truths) - set(before_truths) != expected_new_truth_ids:
+    if set(after_truths) != set(before_truths) | expected_new_truth_ids:
         raise ValidationError("Adventure reward Item Truth additions do not match granted items")
-    for item_id in set(before_truths) & set(after_truths):
+    for item_id in before_truths:
+        if item_id in granted_truth_ids:
+            check_reward_truth(item_id, before_truths[item_id], reward_truths[item_id])
         if before_truths[item_id] != after_truths[item_id]:
             raise ValidationError("Adventure reward cannot rewrite Item Truth")
     for item_id in expected_new_truth_ids:
@@ -935,7 +973,7 @@ def _check_adventure_close(context: MechanicContext) -> None:
         if old_xp == "not-applicable":
             if grant["xp"] != 0 or new_xp != old_xp:
                 raise ValidationError("Milestone level-up is a separate transition")
-        elif int(new_xp) != int(old_xp) + grant["xp"]:
+        elif new_xp != str(int(old_xp) + grant["xp"]):
             raise ValidationError("Adventure XP reward was not granted exactly")
         before_items, before_equipment, before_item_events = sheet_inventory(read_existing(root, relative), relative)
         after_items, after_equipment, after_item_events = sheet_inventory(overlays[relative], relative)
@@ -962,9 +1000,10 @@ def _check_adventure_close(context: MechanicContext) -> None:
                     raise ValidationError("Adventure reward item definition mismatch")
             elif item_id in before_items and item_id in after_items and before_items[item_id] != after_items[item_id]:
                 raise ValidationError("Unrelated inventory item changed during reward")
-        before_markers = set(re.findall(r"(?m)^- Reward marker ID: ([a-z0-9-]+)$", before["Features"]))
-        after_markers = set(re.findall(r"(?m)^- Reward marker ID: ([a-z0-9-]+)$", after["Features"]))
-        if after_markers - before_markers != set(grant["markers"]):
+        before_markers = reward_markers(before["Features"])
+        after_markers = reward_markers(after["Features"])
+        if (not set(before_markers).isdisjoint(grant["markers"]) or
+                sorted(after_markers) != sorted(before_markers + list(grant["markers"]))):
             raise ValidationError("Adventure Features reward IDs were not granted exactly")
 
 

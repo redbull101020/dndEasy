@@ -19,12 +19,20 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from transaction_store import read_bounded
 from v4_core import _safe_path, validate
 
 
-ARCHIVE_NAME = "GPT-DND-Runtime-v4.2-2026-12-30.zip"
+ARCHIVE_NAME = "GPT-DND-Runtime-v4.2.1-2026-12-30.zip"
 CHECKSUM_NAME = ARCHIVE_NAME.removesuffix(".zip") + ".sha256"
 ZIP_TIMESTAMP = (2026, 12, 30, 0, 0, 0)
+
+# These two documents are mutable in a campaign. Pin only the distribution
+# templates here, independently of the state validation used during play.
+TEMPLATE_SHA256 = {
+    "CAMPAIGN.md": "e49bf6a2f9b15cfa7d479608293b4d85dc5ea0236aae83b930a9bd2c097a098b",
+    "SAVE.md": "a80433d8b17d1e160473c5fdc7ab90b07f09a989083ea6479f19e8ab104db8f6",
+}
 
 ROOT_FILES = (
     "ACCEPTANCE_TEST.md",
@@ -76,6 +84,10 @@ TOOL_FILES = tuple(f"tools/{name}" for name in (
     "test_v42_snapshot.py",
     "test_v42_store.py",
     "test_v42_trust.py",
+    "test_v421_boundary.py",
+    "test_v421_commit.py",
+    "test_v421_context.py",
+    "test_v421_mechanics.py",
     "dice.py",
     "state_commit.py",
     "state_render.py",
@@ -114,7 +126,9 @@ def reset_inherited_permissions(path: Path, *, platform: str = os.name) -> None:
         raise RuntimeError(f"Could not restore inherited Windows permissions for {path}: {detail}")
 
 
-def audit_sources(root: Path) -> None:
+def audit_sources(root: Path) -> dict[str, bytes]:
+    distribution = Path(__file__).resolve().parents[1]
+    reviewed = {}
     expected = set(PACKAGE_FILES)
     if len(expected) != len(PACKAGE_FILES):
         raise RuntimeError("Release allowlist contains duplicates")
@@ -125,10 +139,16 @@ def audit_sources(root: Path) -> None:
         resolved = path.resolve(strict=True)
         if root != resolved and root not in resolved.parents:
             raise RuntimeError(f"Release file escapes root: {relative}")
-        data = path.read_bytes()
+        data = read_bounded(path)
         if b"\r" in data or data.startswith(b"\xef\xbb\xbf"):
             raise RuntimeError(f"Release files require UTF-8 without BOM and LF: {relative}")
         text = data.decode("utf-8")
+        if relative in TEMPLATE_SHA256:
+            if hashlib.sha256(data).hexdigest() != TEMPLATE_SHA256[relative]:
+                raise RuntimeError(f"Modified campaign template cannot be distributed: {relative}")
+        elif root != distribution and data != read_bounded(_safe_path(distribution, relative)):
+            raise RuntimeError(f"Source differs from the verified distribution: {relative}")
+        reviewed[relative] = data
         for forbidden in ("v" + "3_core", ".tmp-v" + "3", "RuntimeV" + "3", "Format version: " + "3"):
             if forbidden in text:
                 raise RuntimeError(f"Stale implementation token in {relative}: {forbidden}")
@@ -142,16 +162,17 @@ def audit_sources(root: Path) -> None:
         entries = {path.name for path in (root / directory).iterdir() if path.name != "__pycache__"}
         if entries != {"README.md"}:
             raise RuntimeError(f"Generated runtime state is present in {directory}/")
+    return reviewed
 
 
-def write_archive(root: Path, target: Path) -> None:
+def write_archive(reviewed: dict[str, bytes], target: Path) -> None:
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for relative in PACKAGE_FILES:
             info = zipfile.ZipInfo(relative, ZIP_TIMESTAMP)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            archive.writestr(info, (root / relative).read_bytes(), compresslevel=9)
+            archive.writestr(info, reviewed[relative], compresslevel=9)
 
 
 def verify_archive(path: Path) -> None:
@@ -168,7 +189,7 @@ def create_release(root: Path, output_dir: Path) -> tuple[Path, Path]:
     state = validate(root)
     if state["status"] != "PASS" or state["workflow_stage"] != "new":
         raise RuntimeError("A validated, pristine template is required")
-    audit_sources(root)
+    reviewed = audit_sources(root)
     output_dir.mkdir(parents=True, exist_ok=True)
     archive_target = output_dir / ARCHIVE_NAME
     checksum_target = output_dir / CHECKSUM_NAME
@@ -178,7 +199,7 @@ def create_release(root: Path, output_dir: Path) -> tuple[Path, Path]:
         temporary_dir = Path(temporary)
         archive_temp = temporary_dir / ARCHIVE_NAME
         checksum_temp = temporary_dir / CHECKSUM_NAME
-        write_archive(root, archive_temp)
+        write_archive(reviewed, archive_temp)
         verify_archive(archive_temp)
         digest = sha256(archive_temp)
         checksum_temp.write_text(f"{digest}  {ARCHIVE_NAME}\n", encoding="ascii", newline="\n")

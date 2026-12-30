@@ -401,9 +401,8 @@ def envelope_with_metrics(profile: str, validation: dict[str, object], sources: 
         "data": data,
     }
     if include_diagnostics:
-        envelope["source_hashes"] = {
-            relative: digest_text(text) for relative, text in sorted(sources.items())
-        }
+        hashes = {relative: digest_text(text) for relative, text in sorted(sources.items())}
+        envelope["source_hashes"] = hashes
         envelope["metrics"] = metrics
     for _ in range(16):
         rendered = compact_json(envelope)
@@ -415,6 +414,16 @@ def envelope_with_metrics(profile: str, validation: dict[str, object], sources: 
         previous = (metrics["output_chars"], metrics["output_bytes"], metrics["output_budget_usage"])
         metrics["output_chars"], metrics["output_bytes"], metrics["output_budget_usage"] = values
         if values == previous:
+            # The historical roster is unbounded. Preserve the normal debug
+            # schema when possible and remeasure after summarizing only sheets.
+            if include_diagnostics and len(rendered) > output_budget and "character_hashes_summary" not in envelope:
+                sheets = {key: value for key, value in hashes.items() if key.startswith("characters/")}
+                if sheets:
+                    envelope["character_hashes_summary"] = {
+                        "count": len(sheets), "sha256": digest_text(compact_json(sheets)),
+                    }
+                    envelope["source_hashes"] = {key: value for key, value in hashes.items() if key not in sheets}
+                    continue
             break
     else:
         raise ValidationError("Context output metrics did not converge")
@@ -533,8 +542,10 @@ def paged_data(data: dict, profile: str, component: str | None, offset: int, cam
     for scope, projection in data.items():
         for key, value in projection.items():
             if key in {"scene", "campaign", "policy"} and isinstance(value, dict):
+                if key != "scene" and component == f"{scope}.{key}":
+                    entries[component] = (projection, key)
                 for name in value:
-                    if not (key == "scene" and name in {"id", "recent_context"}):
+                    if not (key == "scene" and name == "recent_context"):
                         entries[f"{scope}.{key}.{name}"] = (value, name)
             elif key not in {"stage", "next_action", "campaign_id"}:
                 entries[f"{scope}.{key}"] = (projection, key)
@@ -569,6 +580,15 @@ def paged_data(data: dict, profile: str, component: str | None, offset: int, cam
                 remaining -= saving
             if remaining <= 0:
                 break
+        if remaining > 0:
+            # A heavily escaped handoff can leave too little room even for the
+            # individual references. Retain the consent fields and group the rest.
+            public = data["player_visible"]
+            key = "campaign" if "campaign" in public else "policy"
+            if key in public:
+                grouped = {name: value for name, value in public[key].items() if name in AUTHORITY_SECTIONS}
+                grouped["deferred"] = f"player_visible.{key}"
+                public[key] = grouped
     return data
 
 

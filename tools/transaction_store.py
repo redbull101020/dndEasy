@@ -153,6 +153,15 @@ def read_status(root: Path, folder: Path) -> str | None:
     return raw.strip().decode("ascii")
 
 
+def operation_status(root: Path, folder: Path) -> str | None:
+    """Only abort may proceed once its cancellation record has been started."""
+    status = read_status(root, folder)
+    if status != "aborted" and any(tx_path(root, folder, name).exists()
+                                   for name in ("abort.json", "abort.json.tmp-v4")):
+        raise ValidationError("Interrupted cancellation; retry abort with the original reason")
+    return status
+
+
 def iter_transaction_statuses(root: Path) -> Iterator[tuple[Path, str | None]]:
     directory = _checked(root, "transactions", directory=True, missing=False)
     with os.scandir(directory) as entries:
@@ -223,6 +232,27 @@ def write_durable(path: Path, data: bytes, *, resume: bool = False) -> None:
             stream.flush()
             os.fsync(stream.fileno())
     os.replace(temp, path)
+
+
+def write_abort(root: Path, folder: Path, record: dict) -> None:
+    """Publish cancellation in order. Never replace a previously chosen reason."""
+    path = tx_path(root, folder, "abort.json")
+    status = tx_path(root, folder, "status")
+    data = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    if len(data) > ABORT_LIMIT:
+        raise ValidationError("Oversized abort record")
+    # A status temp can only belong to this cancellation after the record was
+    # published. Reject conflicts before writing even the first file.
+    pending_status = pending_write(status, b"aborted\n")
+    pending_record = pending_write(path, data)
+    if path.exists():
+        if pending_record or read_bounded(path, ABORT_LIMIT) != data:
+            raise ValidationError("Abort record conflicts with the original cancellation")
+    elif pending_status:
+        raise ValidationError("Pending abort status has no published cancellation record")
+    else:
+        write_durable(path, data, resume=True)
+    write_durable(status, b"aborted\n", resume=True)
 
 
 def load_proposal(root: Path, folder: Path) -> dict:

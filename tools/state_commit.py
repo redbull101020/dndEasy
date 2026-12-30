@@ -38,8 +38,8 @@ from transaction_rules import (
 )
 from transaction_store import (
     CHECK_TYPES, JSON_LIMIT, MANIFEST_LIMIT, canonical_path, digest, load_proposal,
-    pending_write, prepared_manifest, read_bounded, read_existing, read_json, read_status,
-    target_list, transaction_folder, tx_path, unfinished_transaction, write_durable,
+    operation_status, pending_write, prepared_manifest, read_bounded, read_existing, read_json, read_status,
+    target_list, transaction_folder, tx_path, unfinished_transaction, write_abort, write_durable,
 )
 from runtime_model import check_pause_transition, check_stage_step
 from v4_core import ValidationError, field, inventory_events, item_truth_definition, validate
@@ -57,7 +57,7 @@ def begin(root: Path, identifier: str, *, validate_state: bool = True) -> dict[s
     if folder.exists() and not folder.is_dir():
         raise ValidationError("Transaction path is not a directory")
     folder.mkdir(exist_ok=True)
-    return {"status": read_status(root, folder) or "open", "transaction": identifier}
+    return {"status": operation_status(root, folder) or "open", "transaction": identifier}
 
 
 def _persist_roll(root: Path, folder: Path, record: dict) -> None:
@@ -89,7 +89,7 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
         if reroll_origin is not None or check_type not in {None, "check"}:
             raise ValidationError("This check requires a player character")
         actor = None
-    status = read_status(root, folder)
+    status = operation_status(root, folder)
     if status == "aborted":
         raise ValidationError("An aborted roll cannot be reused")
     record = recorded_rolls(root, folder, resume=True)
@@ -162,7 +162,6 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
 def abort(root: Path, folder: Path, reason: str) -> dict:
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
         raise ValidationError("Abort requires a concrete reason")
-    status = tx_path(root, folder, "status")
     current = read_status(root, folder)
     if current not in {None, "rolled", "preparing"}:
         raise ValidationError("Prepared or partially written package can only recover forward")
@@ -179,10 +178,9 @@ def abort(root: Path, folder: Path, reason: str) -> dict:
             copy = tx_path(root, folder, f"old/{target}")
             if copy.is_file() and digest(read_bounded(copy)) != digest(read_existing(root, target)):
                 raise ValidationError("Game file already changed; abort forbidden")
-    write_durable(tx_path(root, folder, "abort.json"), (json.dumps({"reason": reason, "rolls": record["rolls"] if record else []},
-                                                      ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-    write_durable(status, b"aborted\n")
-    return {"status": "aborted", "reason": reason, "rolls": record["rolls"] if record else []}
+    cancellation = {"reason": reason, "rolls": record["rolls"] if record else []}
+    write_abort(root, folder, cancellation)
+    return {"status": "aborted", **cancellation}
 
 
 def check_adventure_transition(old: bytes, new: bytes, mechanic: dict, targets: list[str]) -> None:
@@ -252,7 +250,7 @@ def ordinary_turn(old: bytes, new: bytes, targets: list[str], mechanic: dict) ->
 
 def prepare(root: Path, folder: Path) -> dict:
     status = tx_path(root, folder, "status")
-    present_status = read_status(root, folder)
+    present_status = operation_status(root, folder)
     if present_status not in {None, "rolled", "preparing"}:
         raise ValidationError("Transaction is already prepared")
     conflict = unfinished_transaction(root, folder)
@@ -388,20 +386,45 @@ def prepare(root: Path, folder: Path) -> dict:
     return candidate
 
 
+def _verify_prepared_rolls(root: Path, folder: Path, manifest: dict) -> None:
+    # recorded_rolls validates every receipt, the aggregate hash and proposal.
+    # During recovery some canonical files may already contain the new state.
+    record = recorded_rolls(root, folder)
+    if record is None:
+        if manifest["roll_sha256"] is not None:
+            raise ValidationError("Prepared transaction lost its durable roll record")
+        return
+    proposal = manifest["proposal"]
+    if (record["baseline"] != manifest["baseline"] or
+            record["configuration_revision"] != proposal["expected_configuration_revision"] or
+            record["save_revision"] != proposal["expected_save_revision"]):
+        raise ValidationError("Roll record differs from the prepared baseline")
+
+
+def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
+    _verify_prepared_rolls(root, folder, manifest)
+    current = validate(root)
+    receipt = manifest["candidate"]
+    if (receipt["campaign_id"] != current["campaign_id"] or
+            receipt["save_revision"] > current["save_revision"]):
+        raise ValidationError("Invalid transaction receipt")
+    return {**receipt, "transaction": folder.name, "replayed": True,
+            "current_save_revision": current["save_revision"]}
+
+
 def apply_or_recover(root: Path, folder: Path, *, recovery: bool = True) -> dict:
     status_path = tx_path(root, folder, "status")
-    status = read_status(root, folder)
+    status = operation_status(root, folder)
     if status == "preparing" or (status in {None, "rolled"} and pending_write(status_path, b"preparing\n")):
         prepare(root, folder)
         recovery = True
         status = "prepared"
     if status == "committed":
-        return validate(root)
+        return _replay_receipt(root, folder, prepared_manifest(root, folder))
     if status != "prepared":
         raise ValidationError("Transaction status is not prepared")
     manifest = prepared_manifest(root, folder)
-    if digest(read_existing(root, f"transactions/{folder.name}/rolls.json")) != manifest["roll_sha256"]:
-        raise ValidationError("Durable roll record changed after preparation")
+    _verify_prepared_rolls(root, folder, manifest)
     files = manifest["files"]
     targets = target_list(manifest["proposal"])
     fast = manifest["candidate"].get("scope") == "turn" and not recovery
@@ -479,7 +502,7 @@ def resolve_check(root: Path, identifier: str, roll_id: str, expression: str, mo
 def commit_intent(root: Path, identifier: str) -> dict:
     """Render, prepare and apply one semantic intent while preserving recovery states."""
     folder = transaction_folder(root, identifier)
-    status = read_status(root, folder)
+    status = operation_status(root, folder)
     recovery = status in {"preparing", "prepared"}
     if status in {None, "rolled"}:
         from state_render import render
@@ -494,14 +517,7 @@ def commit_intent(root: Path, identifier: str) -> dict:
     if request.stat().st_size > 1024 * 1024 or digest(read_bounded(request, JSON_LIMIT)) != manifest.get("intent_sha256"):
         raise ValidationError("Transaction ID conflict: the original intent differs or is unavailable")
     if status == "committed":
-        current = validate(root)
-        receipt = manifest["candidate"]
-        if (receipt.get("status") != "PASS" or receipt.get("campaign_id") != current["campaign_id"] or
-                receipt.get("save_revision") != manifest["proposal"]["expected_save_revision"] + 1 or
-                receipt["save_revision"] > current["save_revision"]):
-            raise ValidationError("Invalid transaction receipt")
-        return {**receipt, "transaction": identifier, "replayed": True,
-                "current_save_revision": current["save_revision"]}
+        return _replay_receipt(root, folder, manifest)
     result = apply_or_recover(root, folder, recovery=recovery)
     return {**result, "transaction": identifier, "replayed": False}
 
