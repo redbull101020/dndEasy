@@ -170,7 +170,8 @@ def set_item_effect_ledger(save: str, events: list[str]) -> str:
 class Fixture:
     def __init__(self, stage: str = "new", party: int = 1, included: tuple[int, ...] = (1,)):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        # Windows TEMP can contain a short name even when validation returns long paths.
+        self.root = Path(self.temp.name).resolve(strict=True)
         for directory in ("characters", "adventures", "transactions", "workshops", "references", "journal", "backups", "tools"):
             (self.root / directory).mkdir()
         for file in ("CAMPAIGN.md", "SAVE.md"):

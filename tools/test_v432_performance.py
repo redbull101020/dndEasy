@@ -4,6 +4,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import stat
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,24 @@ from v4_core import ValidationError, validate
 
 
 TX = "00000020"
+
+
+class HistoryPathTests(unittest.TestCase):
+    def test_history_reads_match_aliased_temp_path(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        child = Path(tmp.name) / "child"
+        child.mkdir()
+        # Keep cleanup tied to the real directory, never to the alias ending in "..".
+        alias = SimpleNamespace(name=str(child / ".."), cleanup=tmp.cleanup)
+        with patch.object(tempfile, "TemporaryDirectory", return_value=alias):
+            game = Fixture("playing")
+        status = game.root / "transactions" / "00000001" / "status"
+        status.parent.mkdir()
+        status.write_bytes(b"committed\n")
+        with patch.object(store, "read_bounded", wraps=store.read_bounded) as read:
+            build_context(game.root, "turn", actor="pc-01")
+        self.assertEqual([c.args[0] for c in read.call_args_list if c.args[0].name == "status"], [status])
 
 
 class HistoryTests(unittest.TestCase):

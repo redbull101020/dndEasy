@@ -23,9 +23,9 @@ from transaction_store import read_bounded
 from v4_core import _safe_path, validate
 
 
-ARCHIVE_NAME = "GPT-DND-Runtime-v4.3.0-beta.1-2026-12-30.zip"
+ARCHIVE_NAME = "GPT-DND-Runtime-v4.3.0-beta.2-2026-12-31.zip"
 CHECKSUM_NAME = ARCHIVE_NAME.removesuffix(".zip") + ".sha256"
-ZIP_TIMESTAMP = (2026, 12, 30, 0, 0, 0)
+ZIP_TIMESTAMP = (2026, 12, 31, 0, 0, 0)
 
 # These two documents are mutable in a campaign. Pin only the distribution
 # templates here, independently of the state validation used during play.

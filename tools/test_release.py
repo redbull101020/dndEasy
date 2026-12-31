@@ -9,7 +9,7 @@ import zipfile
 from unittest import mock
 from pathlib import Path
 
-from build_release import (ARCHIVE_NAME, CHECKSUM_NAME, PACKAGE_FILES, create_release,
+from build_release import (ARCHIVE_NAME, CHECKSUM_NAME, PACKAGE_FILES, audit_sources, create_release,
                            reset_inherited_permissions, sha256)
 
 
@@ -24,7 +24,16 @@ class ReleasePackagingTests(unittest.TestCase):
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
-        return root
+        # audit_sources expects the same canonical root that create_release supplies.
+        return root.resolve(strict=True)
+
+    def test_package_audit_accepts_aliased_temp_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Exercise two names for one directory even when Windows 8.3 names are disabled.
+            child = Path(tmp) / "child"
+            child.mkdir()
+            root = self.copy_runtime(child / "..")
+            self.assertEqual(set(audit_sources(root)), set(PACKAGE_FILES))
 
     @mock.patch("build_release.subprocess.run")
     def test_windows_release_permissions_are_reset_to_parent_acl(self, run: mock.Mock) -> None:

@@ -1,4 +1,4 @@
-# GPT D&D Campaign Runtime V4.3 Beta 1 — контракт ведущего
+# GPT D&D Campaign Runtime V4.3 Beta 2 — контракт ведущего
 
 ## Режим и доверие
 

@@ -33,9 +33,9 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/transaction_store.py": "c8eed5a88db80661863db6eafa21bc173b624caa9cf32fc97c837375422cdcb0",
     "tools/transaction_rules.py": "69c8c241a4a363e64a9858eb9c73f9d063d4f5d0037585b1925c54151feffe16",
     "tools/transaction_checks.py": "2e8d2af61e4c5ed5430b38a6c015fbc39e7a142a0fb65ffc21ae077e74d28a52",
-    "AGENTS.md": "789dc9c8a06f8312b6c362ef706a29265d182da1548f402a9e48932d31eb395c",
-    "PROJECT_INSTRUCTIONS.md": "775543be1c2d4a6b117be2a078e877f85912ff7421443ab181cf2ffbdd66e0c0",
-    "workshops/COORDINATOR_GUIDE.md": "efbe946ab84f53cf1251f256c2ca866f5cf81999b1a044cc6df9c1c07124198f",
+    "AGENTS.md": "1d9576218efba273a790a12716ade855d2961ad1442b5110fc2e85138555ce53",
+    "PROJECT_INSTRUCTIONS.md": "beac2dcd612c3f70c47a79bd4abd8984343cb44df2a6ddf4c361d2b0977e5a35",
+    "workshops/COORDINATOR_GUIDE.md": "2ec0696db3fa489c161034649245b574f0f62be97dfa23fd4154c2bc2c30c654",
     "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
     "workshops/CHARACTER_GUIDE.md": "1ef999502323d29fc8da53c985baf21bb9ec80f074547a0b2173f7b6b04c3fa8",
     "workshops/NARRATIVE_GUIDE.md": "86e18cbb32629e5dd7e4ec1da446ef6fd711864c03594006eec4387d91c65adc",
@@ -48,7 +48,7 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
     "tools/turn_context.py": "ebae38cf311ee07c4a9b119b2ddac3833deeb2a9abb88667c7a1205c63a4d16c",
     "tools/validate_runtime.py": "e8779fe628b42a7cb3afaa7f52b316c2c1d2d8d0f6972cf02040a84c425cf71a",
-    "tools/build_release.py": "0c630fd653bb3065a6d76b8a3d983b205adbb4c4d6687b1e0b1f0ac41963805d",
+    "tools/build_release.py": "2a8d873e227d44f709e232fb9c5fc94342d56413ce370fdc69a6b289d4e60846",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
