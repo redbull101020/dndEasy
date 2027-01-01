@@ -154,6 +154,26 @@ def canonical_path(root: Path, relative: str) -> Path:
     return _checked(root, relative)
 
 
+def draft_temporary(root: Path, folder: Path) -> str | None:
+    """Find one interrupted draft write without traversing links or arbitrary directories."""
+    directories = {"new", "old", "new/characters", "old/characters", "new/adventures", "old/adventures"}
+    pending = None
+    todo = [folder]
+    while todo:
+        for entry in todo.pop().iterdir():
+            name = entry.relative_to(folder).as_posix()
+            if name in directories:
+                todo.append(_checked(root, f"transactions/{folder.name}/{name}", directory=True, missing=False))
+                continue
+            tx_path(root, folder, name)
+            # Cancellation itself can be resumed independently of the draft write.
+            if name.endswith(".tmp-v4") and name not in {"abort.json.tmp-v4", "status.tmp-v4"}:
+                if pending is not None:
+                    raise ValidationError("Conflicting temporary transaction files")
+                pending = name.removesuffix(".tmp-v4")
+    return pending
+
+
 def read_bounded(path: Path | str, limit: int = MAX_TEXT_BYTES) -> bytes:
     """Read the original size, allowing at most one extra byte to detect growth."""
     info = os.lstat(path)
@@ -428,8 +448,9 @@ def _validate_candidate(candidate: dict, proposal: dict) -> None:
             raise ValidationError("Invalid prepared adventure ID")
 
 
-def prepared_manifest(root: Path, folder: Path) -> dict:
-    manifest = read_json(tx_path(root, folder, "manifest.json"), MANIFEST_LIMIT)
+def prepared_manifest(root: Path, folder: Path, *, pending: bool = False) -> dict:
+    name = "manifest.json.tmp-v4" if pending else "manifest.json"
+    manifest = read_json(tx_path(root, folder, name), MANIFEST_LIMIT)
     mandatory = {"proposal", "files", "candidate", "baseline", "roll_sha256"}
     if (set(manifest) not in (mandatory, mandatory | {"intent_sha256"}) or
             not all(isinstance(manifest[name], dict) for name in ("proposal", "files", "candidate")) or

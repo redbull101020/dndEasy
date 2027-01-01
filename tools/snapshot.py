@@ -84,10 +84,17 @@ def _files(root: Path, *, snapshot: bool, directory: str = ""):
         if not snapshot and directory in DATA_DIRS and entry.name == "README.md":
             continue
         if name.startswith("transactions/"):
-            require(directory != "transactions" and not name.endswith(".tmp-v4"),
-                    f"Unexpected transaction entry: {name}")
+            require(directory != "transactions", f"Unexpected transaction entry: {name}")
             _, identifier, member = name.split("/", 2)
-            tx_path(root, root / "transactions" / identifier, member)
+            folder = root / "transactions" / identifier
+            tx_path(root, folder, member)
+            if member.endswith(".tmp-v4"):
+                # A cancelled draft is never resumed. Preserve the temporary
+                # bytes at the source only. Never accept them from an import.
+                require(not snapshot and operation_status(root, folder) == "aborted",
+                        f"Unexpected transaction entry: {name}")
+                _verified_cancellation(root, folder)
+                continue
         else:
             require(allowed_target(name) or re.fullmatch(r"journal/[0-9]+\.md", name),
                     f"Unexpected campaign data: {name}")

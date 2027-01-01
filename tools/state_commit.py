@@ -41,11 +41,11 @@ from transaction_rules import (
 )
 from transaction_store import (
     ABORT_LIMIT, CHECK_TYPES, JSON_LIMIT, MANIFEST_LIMIT, STATUS_LIMIT, canonical_path, digest,
-    iter_transaction_statuses, load_proposal,
+    draft_temporary, iter_transaction_statuses, load_proposal,
     operation_status, pending_write, prepared_manifest, read_bounded, read_existing, read_json, read_status,
     serialized_writer, target_list, transaction_folder, tx_path, unfinished_transaction, write_abort, write_durable,
 )
-from runtime_model import check_pause_transition, check_stage_step
+from runtime_model import check_pause_transition, check_stage_step, require
 from v4_core import ValidationError, field, inventory_events, item_truth_definition, validate
 
 
@@ -257,8 +257,82 @@ def _draft_blocking_recovery(root: Path, folder: Path) -> bool:
     return True
 
 
+def _old_copy_digest(root: Path, target: str, revision: int) -> str | None:
+    """The first later write kept the bytes that were current at cancellation."""
+    current = read_existing(root, "SAVE.md")
+    latest = int(value(current, "Save revision"))
+    require(revision <= latest, "Future cancelled transaction")
+    expected = digest(current if target == "SAVE.md" else read_existing(root, target))
+    if revision < latest:
+        for other, status in iter_transaction_statuses(root):
+            # A later apply can already have replaced SAVE.md while it still
+            # holds the prepared status. Its old files are sealed by then.
+            if status in {"prepared", "committed"}:
+                receipt = prepared_manifest(root, other)
+                changed = receipt["candidate"]["save_revision"]
+                if revision < changed <= latest and target in receipt["files"]:
+                    latest = changed - 1
+                    expected = receipt["files"][target]["old"]
+                    if latest == revision:
+                        break
+    return expected
+
+
+def _check_cancelled_draft(root: Path, folder: Path, status: str | None) -> None:
+    """Only a verified unpublished draft can stay behind after cancellation.
+
+    Never unlink evidence, publish a candidate, or waive a pending dice write.
+    Older installations may have already cancelled and advanced the campaign.
+    """
+    name = draft_temporary(root, folder)
+    if name is None:
+        return
+    path = tx_path(root, folder, name)
+    temp = tx_path(root, folder, name + ".tmp-v4")
+    if name.startswith("old/") or name == "manifest.json":
+        require(status in {"preparing", "aborted"} and not path.exists(), "Unexpected preparation file")
+        if name == "manifest.json":
+            manifest = prepared_manifest(root, folder, pending=True)
+            require(pending_write(path, _manifest_bytes(manifest)), "Missing pending manifest")
+            # An unpublished manifest cannot be checked by recorded_rolls,
+            # which binds rolls to a manifest only after preparation.
+            rolls = recorded_rolls(root, folder)
+            require(manifest["roll_sha256"] == digest(read_existing(root, f"transactions/{folder.name}/rolls.json"))
+                    and manifest["proposal"]["rolls"] == (rolls["rolls"] if rolls else []),
+                    "Temporary manifest differs from recorded rolls")
+            _verify_package_contents(root, folder, manifest)
+        else:
+            proposal = load_proposal(root, folder)
+            target = name[4:]
+            require(target in target_list(proposal), "Unexpected temporary backup")
+            expected = _old_copy_digest(root, target, proposal["expected_save_revision"])
+            require(digest(read_bounded(temp)) == expected, "Temporary backup differs from the original")
+        return
+
+    from state_render import check_output, compact_json, load_intent, render_history
+    if name == "intent.json":
+        from protocol import validate_intent
+        from workshop_render import workshop
+        allowed = {temp.name, "status", "abort.json", "abort.json.tmp-v4", "status.tmp-v4"}
+        require(status in {None, "aborted"} and all(p.name in allowed for p in folder.iterdir()),
+                "Conflicting workshop draft")
+        intent = read_json(temp, JSON_LIMIT)
+        validate_intent(intent)
+        require(workshop(intent) and pending_write(path, compact_json(intent)), "Invalid workshop draft")
+        return
+    require(status in {None, "rolled", "aborted"}, "Unexpected render file")
+    _, raw = load_intent(root, folder)
+    prior, plan = render_history(root, folder, digest(raw))
+    require(plan is not None, "Missing interrupted render plan")
+    if name in {"render-pending.json", "render.json"}:
+        require(pending_write(path, compact_json(plan)), "Changed temporary render record")
+    else:
+        require(name in plan["files"], "Unowned temporary render output")
+        check_output(root, folder, name, prior, plan)
+
+
 def _verified_cancellation(root: Path, folder: Path) -> dict:
-    """Read a completed cancellation without relying on today's game state."""
+    """Verify the original cancellation, including any unpublished draft."""
     if any(tx_path(root, folder, name).exists() for name in
            ("manifest.json", "abort.json.tmp-v4", "status.tmp-v4")):
         raise ValidationError("Conflicting cancellation records")
@@ -269,6 +343,7 @@ def _verified_cancellation(root: Path, folder: Path) -> dict:
     if (not isinstance(reason, str) or not reason.strip() or len(reason) > 1000 or
             original != {"reason": reason, "rolls": record["rolls"] if record else []}):
         raise ValidationError("Inconsistent cancellation record")
+    _check_cancelled_draft(root, folder, "aborted")
     return original
 
 
@@ -304,6 +379,7 @@ def _cancellation_plan(root: Path, folder: Path, current: str | None, reason: st
             copy = tx_path(root, folder, f"old/{target}")
             if copy.is_file() and digest(read_bounded(copy)) != digest(read_existing(root, target)):
                 raise ValidationError("Game file already changed; abort forbidden")
+    _check_cancelled_draft(root, folder, current)
     return {"reason": reason, "rolls": record["rolls"] if record else []}
 
 
@@ -560,6 +636,10 @@ def _verify_prepared_package(root: Path, folder: Path, manifest: dict) -> None:
 def _verify_committed_package(root: Path, folder: Path, manifest: dict) -> None:
     if any(tx_path(root, folder, name).exists() for name in ("abort.json", "abort.json.tmp-v4", "status.tmp-v4")):
         raise ValidationError("Conflicting transaction status")
+    _verify_package_contents(root, folder, manifest)
+
+
+def _verify_package_contents(root: Path, folder: Path, manifest: dict) -> None:
     _verify_prepared_package(root, folder, manifest)
     check_receipt_save(root, folder, manifest)
     for target, versions in manifest["files"].items():

@@ -70,18 +70,21 @@ def _settings(root: Path, campaign: str, action: dict, metadata: dict) -> str:
     data = action["fields"]
     first = action["op"] == "campaign-initialize"
     if first:
-        allowed = INITIAL_FIELDS | {"Roll authority"}
+        allowed = INITIAL_FIELDS | {"Roll authority", "Baseline reference SHA-256"}
         require(INITIAL_FIELDS <= data.keys() <= allowed, "Incomplete or unexpected initial settings")
-        # Accept common shorthand at intake without changing validation of existing saves.
-        method = data["Ability score method"].casefold()
-        if re.search(r"\b(?:[0-9]*[dк][0-9]+|random\b|случайн\w*)", method):
-            require("Roll authority" in data and data["Roll authority"].strip() not in {"", "not-set"},
-                    "Random abilities need roll authority before creation")
+        # An unpinned preview discovers the source. Never replace the caller's
+        # approved digest with a new one when the same path has different bytes.
+        data = data.copy()
+        expected = data.pop("Baseline reference SHA-256", None)
         access = data["Baseline reference access"]
         if access.startswith("local: references/"):
             ref = _safe_path(root, access.removeprefix("local: "))
             reference_hash = digest(read_bounded(ref, 256 * 1024 * 1024))
+            if action["approved"] or expected is not None:
+                require(expected == reference_hash,
+                        "Missing or changed Baseline reference SHA-256. Preview the local file and approve again.")
         else:
+            require(expected is None, "Baseline reference SHA-256 is only accepted for a local file")
             reference_hash = "remote-unpinned" if access.startswith("remote: ") else "not-applicable"
         metadata["Baseline reference SHA-256"] = reference_hash
     else:
@@ -235,6 +238,9 @@ def build(root: Path, baseline: dict, intent: dict, action: dict, now: str,
         settings = {"Campaign ID": cid, "Configuration revision": revision, "Updated at": now,
                     "Last configuration change": op}
         outputs["CAMPAIGN.md"] = _settings(root, campaign, action, settings).encode()
+        if (preview_details is not None and op == "campaign-initialize" and
+                action["fields"]["Baseline reference access"].startswith("local: references/")):
+            preview_details["baseline_reference_sha256"] = settings["Baseline reference SHA-256"]
         updates["Campaign configuration revision"] = revision
         following = "await-lore"
     elif op in {"lore-approve", "story-approve"}:

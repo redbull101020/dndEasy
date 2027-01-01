@@ -24,18 +24,18 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/diagnostics.py": "18b25f340397a9d5a0f1236a1fcc4ffd1b25888c2b7f80f2db250e64582b96dc",
     "tools/level_up.py": "9a2e5668d7b0033520ea9df0bec18d3136e3f1280d4779cd3e0a045efa091c6c",
     "tools/workshop_character.py": "3f0ee341fce2855f98c4d0f94f9b5a624a7e14177c3daa9d52ad634c2f15e2cf",
-    "tools/workshop_render.py": "6a901839a1096b7107cbcb712d8e5a36869cdd4e1818f77099dbe227e887c60d",
-    "SETUP_GUIDE.md": "0248d13ae5671751f3353f4402ab28d95c6926e6c8efc6fbb48ab8e41698e87a",
+    "tools/workshop_render.py": "616f33ef72b06ed4e112b89b8be66162dc70499335465c681ae4c5cbcbeb945a",
+    "SETUP_GUIDE.md": "2e0b3006e01af3645239a01bdac7ed3231c0599a0447cafef3580ca431659324",
     "tools/cli_errors.py": "ed3a564d9c7d7135a3b33024f7f0e882a4f80810892566561b75b1b37da2c1d5",
     "tools/runtime_model.py": "dd31d7401e4a8539f3588474e22be904246e9c28c74fc99bbcd1f6f3fc18ab56",
     "tools/protocol.py": "4af6a1ceabc05fe5fc9e07c9dca57bf909da1d282c3b6017182a338706bf7d00",
-    "tools/snapshot.py": "f0f85ec1b7091d083bbee1873a70e594fb4d43de8fa7fe5e3c13c9237707603e",
-    "tools/transaction_store.py": "3910cc6531a7a12db1a078a8b3f531df3fda1414355c92c7a9a77b86e4e098a9",
+    "tools/snapshot.py": "dcae2c355991abf492c3762ed83f3c6d8c80c2c31871abe90c068d943b73c83d",
+    "tools/transaction_store.py": "b35f74a223e394445e05540fa38e59368cb305bbe54ded2f6ee50209ff04ba36",
     "tools/transaction_rules.py": "69c8c241a4a363e64a9858eb9c73f9d063d4f5d0037585b1925c54151feffe16",
     "tools/transaction_checks.py": "cdec2102cd7dfc89caafbd38b89b2488cd83d615832e690a44bc43b8b314680c",
-    "AGENTS.md": "ed916cb909c596252dd63789c396bbfe351135adf77dc1edc366626e17111a8e",
-    "PROJECT_INSTRUCTIONS.md": "f79fcb30b0904c1e2256c88450c6393ec4733419f2d730964ee124177ba4e9da",
-    "workshops/COORDINATOR_GUIDE.md": "d44850b948d93d16f0c1cb4cece4067208428ce4125c8ef152778df99fe07c9f",
+    "AGENTS.md": "dafb13181e17745fb6165cf63d0ee67d9638d675436428be0748d829f107450e",
+    "PROJECT_INSTRUCTIONS.md": "3b38c76c014aa37bc506f09bebdae86e9ef4c814e2315d84ba2e66199792787e",
+    "workshops/COORDINATOR_GUIDE.md": "8c80a797d73b4f050ed30d629437db59535e0f0b1c3f00f6014ce4a0d0a3aeb5",
     "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
     "workshops/CHARACTER_GUIDE.md": "1ef999502323d29fc8da53c985baf21bb9ec80f074547a0b2173f7b6b04c3fa8",
     "workshops/NARRATIVE_GUIDE.md": "5dcdd90f3afc275abfda5a55663db87342641a806b92ed16fe73dffe62dcf2f7",
@@ -44,11 +44,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "ebcdb648fd9a6094f6ff5210e19fc5528a357aa84e20fc41ad14c8fc4047a1cc",
+    "tools/state_commit.py": "0a26e87408d263729e0587a3cabd1f94892a1cd18cbe6777ce8193219d7fda9a",
     "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
     "tools/turn_context.py": "30e8253d89b84cf2fdca447c7f4af719a95eefbd5c5a69820cf047533de6c025",
     "tools/validate_runtime.py": "e8779fe628b42a7cb3afaa7f52b316c2c1d2d8d0f6972cf02040a84c425cf71a",
-    "tools/build_release.py": "6e89dc9d8d886a7b879fe5da6108bdb61cc33337d847ae23527ee5d844377ec6",
+    "tools/build_release.py": "5a06a9e8b3855a4cc24a814b368ca98e45f818f94bf378bfcd544e27a7032aa1",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -615,6 +615,17 @@ def _text(root: Path, relative: str, overrides: dict[str, bytes], *, required: b
     return data.decode("utf-8") if data is not None else None
 
 
+def _check_roll_authority(campaign: dict[str, str], *, writing_settings: bool) -> None:
+    method = field(campaign["Character Creation"], "Ability score method", "CAMPAIGN.md").casefold()
+    # Older unfinished setups could defer authority for shorthand. Keep them
+    # readable, but check the entire choice on every proposed configuration.
+    explicit = any(token in method for token in ("roll", "брос", "куб"))
+    if explicit or (writing_settings and re.search(
+            r"\b(?:[0-9]+\s*[dдк]\s*[0-9]+|[dдк][0-9]+|random\b|случайн\w*)", method)):
+        require(field(campaign["Roll Policy"], "Roll authority", "CAMPAIGN.md") != "not-set",
+                "Random abilities need roll authority before creation")
+
+
 def _validate_source(root: Path, campaign: dict[str, str], turn: bool) -> None:
     section = campaign["Rules Baseline"]
     access = field(section, "Baseline reference access", "CAMPAIGN.md")
@@ -1164,9 +1175,7 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
         campaign_start = canonical_number(field(campaign["Character Creation"], "Starting level", "CAMPAIGN.md"),
                                           "Starting level", "CAMPAIGN.md", maximum=20)
         require(campaign_start > 0, "Starting level must be 1-20")
-        method = field(campaign["Character Creation"], "Ability score method", "CAMPAIGN.md").lower()
-        if any(token in method for token in ("roll", "брос", "куб")):
-            require(field(campaign["Roll Policy"], "Roll authority", "CAMPAIGN.md") != "not-set", "Random abilities need roll authority before creation")
+        _check_roll_authority(campaign, writing_settings="CAMPAIGN.md" in overlay)
     item_truths = parse_item_truth_registry(save["DM Private State"])
     item_effect_events = parse_item_effect_ledger(save["DM Private State"])
     characters = _load_roster(root, overlay, save, save_rev, campaign_id, item_truths, item_effect_events)

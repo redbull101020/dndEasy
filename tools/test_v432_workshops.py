@@ -143,7 +143,8 @@ class WorkshopTests(unittest.TestCase):
     def test_random_ability_methods_require_authority_before_lore(self):
         state = self.start()
         before = self.files()
-        for method in ("4d6 drop lowest", "3к6", "Случайная генерация", "random"):
+        for method in ("4d6 drop lowest", "3к6", "4д6", "4Д6", "4 d 6", "4 К 6",
+                       "4\u00a0Д\u00a06", "Случайная генерация", "random"):
             with self.subTest(method=method):
                 agreed = initial()
                 agreed["fields"]["Ability score method"] = method
@@ -165,6 +166,17 @@ class WorkshopTests(unittest.TestCase):
             preview(self.root, intent(state, "campaign-initialize", agreed, False))
         self.assertEqual(self.files(), before)
 
+    def test_shorthand_is_checked_in_configuration_writes_and_legacy_setup_is_readable(self):
+        self.start("await-lore")
+        path = self.root / "CAMPAIGN.md"
+        text = path.read_text(encoding="utf-8").replace("standard array", "4Д6")
+        text = text.replace("- Roll authority: none", "- Roll authority: not-set")
+        self.assertIn("- Roll authority: not-set", text)
+        with self.assertRaisesRegex(ValidationError, "roll authority"):
+            validate(self.root, overrides={"CAMPAIGN.md": text.encode()})
+        path.write_bytes(text.encode())
+        self.assertEqual(build_context(self.root, "bootstrap")["workflow_stage"], "await-lore")
+
     def test_reference_digest_and_conflicting_replay(self):
         state = self.start()
         ref = self.root / "references/rules.txt"
@@ -172,7 +184,10 @@ class WorkshopTests(unittest.TestCase):
         agreed = initial()
         agreed["fields"]["Baseline reference access"] = "local: references/rules.txt"
         with patch("workshop_render.secrets.token_hex", side_effect=AssertionError("preview issued an ID")):
-            preview(self.root, intent(state, "campaign-initialize", agreed, False))
+            plan = preview(self.root, intent(state, "campaign-initialize", agreed, False))
+        digest = hashlib.sha256(ref.read_bytes()).hexdigest()
+        self.assertEqual(plan["baseline_reference_sha256"], digest)
+        agreed["fields"]["Baseline reference SHA-256"] = digest
         self.apply("campaign-initialize", agreed, "await-lore")
         self.assertIn(hashlib.sha256(ref.read_bytes()).hexdigest(), (self.root / "CAMPAIGN.md").read_text("utf-8"))
         before = self.files()
@@ -184,6 +199,53 @@ class WorkshopTests(unittest.TestCase):
             submit(self.root, "00000002", intent(validate(self.root), "lore-approve",
                                                  {**lore(), "introduction": "Порт\n## DM Spoilers\nТайна"}))
         self.assertEqual(self.files(), before)
+
+    def test_reference_approval_binds_bytes_before_writing_and_during_retry(self):
+        state = self.start()
+        tx = "00000001"
+        ref = self.root / "references/rules.txt"
+        ref.write_bytes(b"edition A")
+        data = initial()
+        data["fields"]["Baseline reference access"] = "local: references/rules.txt"
+        op = "campaign-initialize"
+        before = self.files()
+        plan = preview(self.root, intent(state, op, data, False))
+        with self.assertRaisesRegex(ValidationError, "SHA-256"):
+            submit(self.root, tx, intent(state, op, data))
+        self.assertEqual(self.files(), before)
+        data["fields"]["Baseline reference SHA-256"] = plan["baseline_reference_sha256"]
+        for content in (None, b"edition B"):
+            if content is None:
+                ref.unlink()
+            else:
+                ref.write_bytes(content)
+            before = self.files()
+            with self.assertRaises(ValidationError):
+                preview(self.root, intent(state, op, data, False))
+            with self.assertRaises(ValidationError):
+                submit(self.root, tx, intent(state, op, data))
+            self.assertEqual(self.files(), before)
+        ref.write_bytes(b"edition A")
+        request = intent(state, op, data)
+        with interrupt_before_replace(self.root / "transactions" / tx / "intent.json"):
+            submit(self.root, tx, request)
+        ref.write_bytes(b"edition B")
+        before = self.files()
+        with self.assertRaisesRegex(ValidationError, "SHA-256"):
+            submit(self.root, tx, request)
+        self.assertEqual(self.files(), before)
+        ref.write_bytes(b"edition A")
+        self.assertFalse(submit(self.root, tx, request)["replayed"])
+        self.assertTrue(submit(self.root, tx, request)["replayed"])
+
+    def test_nonlocal_source_cannot_override_automatic_digest(self):
+        state = self.start()
+        for access in ("model-knowledge-only (degraded)", "remote: https://example.org/rules"):
+            data = initial()
+            data["fields"]["Baseline reference access"] = access
+            data["fields"]["Baseline reference SHA-256"] = "a" * 64
+            with self.assertRaises(ValidationError):
+                preview(self.root, intent(state, "campaign-initialize", data, False))
 
     def test_item_grant_is_approved_but_not_yet_owned(self):
         self.start("between-adventures")
