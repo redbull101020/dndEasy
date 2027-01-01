@@ -58,15 +58,50 @@ class TransactionStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "changed before reading"):
                 store.read_bounded(path, store.STATUS_LIMIT)
 
+    def test_short_reads_return_complete_bytes_and_stay_within_original_budget(self):
+        path = self.folder / "intent.json"
+        payload = bytes(range(256)) * 257
+        path.write_bytes(payload)
+        original = os.read
+        received = 0
+
+        def chunked(fd, size):
+            nonlocal received
+            self.assertLessEqual(size, len(payload) + 1 - received)
+            chunk = original(fd, min(size, 4093))
+            received += len(chunk)
+            return chunk
+
+        with patch.object(os, "read", chunked):
+            result = store.read_bounded(path, len(payload))
+        self.assertIs(type(result), bytes)
+        self.assertEqual(result, payload)
+
+    def test_truncation_after_full_read_is_rejected(self):
+        path = self.folder / "status"
+        path.write_bytes(b"committed\n")
+        original = os.read
+
+        def truncate(fd, size):
+            data = original(fd, size)
+            with path.open("r+b") as other:
+                other.truncate(1)
+            return data
+
+        with patch.object(os, "read", truncate), self.assertRaisesRegex(ValidationError, "changed while reading"):
+            store.read_bounded(path, store.STATUS_LIMIT)
+
     def test_changed_length_and_io_failure_close_the_handle(self):
         path = self.folder / "status"
         path.write_bytes(b"committed\n")
-        for result, error in ((b"committed", ValidationError), (b"committed\nx", ValidationError),
-                              (OSError("read failure"), OSError)):
-            with self.subTest(result=result), patch.object(os, "read", side_effect=[result]) as read:
+        for results, error in (((b"",), ValidationError), ((b"committed", b""), ValidationError),
+                               ((b"committed\nx",), ValidationError), ((b"comm", b"itted\nx"), ValidationError),
+                               ((OSError("read failure"),), OSError), ((b"comm", OSError("retry failed")), OSError)):
+            with self.subTest(results=results), patch.object(os, "read", side_effect=results) as read:
                 with self.assertRaises(error):
                     store.read_bounded(path, store.STATUS_LIMIT)
-                fd, size = read.call_args.args
+                self.assertEqual(read.call_count, len(results))
+                fd, size = read.call_args_list[0].args
                 self.assertEqual(size, len(b"committed\n") + 1)
                 with self.assertRaises(OSError):
                     os.fstat(fd)

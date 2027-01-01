@@ -71,6 +71,43 @@ class HistoryTests(unittest.TestCase):
             self.assertIsNone(store.unfinished_transaction(self.root))
         self.assertEqual(sizes, [len(b"committed\n") + 1] * len(self.previous))
 
+    def test_growth_after_status_read_blocks_roll_before_receipt(self):
+        path = self.previous[-1]
+        info = path.stat()
+        original = os.read
+
+        def append_after_read(fd, size):
+            data = original(fd, size)
+            if os.path.samestat(info, os.fstat(fd)):
+                with path.open("ab") as other:
+                    other.write(b"X")
+            return data
+
+        with patch.object(os, "read", append_after_read), patch("dice.secrets.randbelow", return_value=5) as draw:
+            with self.assertRaisesRegex(ValidationError, "changed while reading"):
+                commit.resolve_check(self.root, TX, "roll-1", "1d20", "normal", 12, actor="pc-01")
+            draw.assert_not_called()
+        self.assertEqual(path.read_bytes(), b"committed\nX")
+        self.assertFalse(self.current.exists())
+
+    def test_partial_status_read_allows_one_durable_roll_and_replay(self):
+        info = self.previous[-1].stat()
+        original = os.read
+
+        def chunked(fd, size):
+            if os.path.samestat(info, os.fstat(fd)):
+                size = min(size, 4)
+            return original(fd, size)
+
+        args = (self.root, TX, "roll-1", "1d20", "normal", 12)
+        with patch.object(os, "read", chunked), patch("dice.secrets.randbelow", return_value=5) as draw:
+            first = commit.resolve_check(*args, actor="pc-01")
+            receipt = self.current / "roll-01.json"
+            before = receipt.read_bytes()
+            self.assertEqual(commit.resolve_check(*args, actor="pc-01"), first)
+            self.assertEqual(receipt.read_bytes(), before)
+            draw.assert_called_once()
+
     def test_fresh_roll_reads_history_once_and_each_write_boundary_checks_again(self):
         read = store.read_bounded
         visits = []

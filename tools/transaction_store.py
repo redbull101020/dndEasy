@@ -155,24 +155,33 @@ def canonical_path(root: Path, relative: str) -> Path:
 
 
 def read_bounded(path: Path | str, limit: int = MAX_TEXT_BYTES) -> bytes:
-    """Limit the actual read too, even if a file grows after the size check."""
+    """Read the original size, allowing at most one extra byte to detect growth."""
     info = os.lstat(path)
     if not _regular(info) or not 0 < info.st_size <= limit:
         raise ValidationError(f"Missing, linked, empty or oversized file: {os.path.basename(path)}")
-    # Read directly into bytes. Even a tiny status would otherwise allocate
-    # a buffered stream and probe for EOF a second time on every pass.
+    size = info.st_size
     fd = os.open(path, _READ_FLAGS)
     try:
         current = os.fstat(fd)
-        if (not _regular(current) or not os.path.samestat(info, current) or
-                current.st_size != info.st_size):
+        if not _regular(current) or not os.path.samestat(info, current) or current.st_size != size:
             raise ValidationError(f"File changed before reading: {os.path.basename(path)}")
-        data = os.read(fd, info.st_size + 1)
+        # Keep the common case to one read. Only an empty read means EOF.
+        data = os.read(fd, size + 1)
+        if data and len(data) < size:
+            data = bytearray(data)
+            while len(data) < size:
+                chunk = os.read(fd, min(size + 1 - len(data), 1024 * 1024))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            data = bytes(data)
+        # The file can grow or shrink after the kernel has copied the bytes.
+        final = os.fstat(fd)
+        if len(data) != size or final.st_size != size or not _regular(final):
+            raise ValidationError(f"File changed while reading: {os.path.basename(path)}")
+        return data
     finally:
         os.close(fd)
-    if len(data) != info.st_size:
-        raise ValidationError(f"File changed while reading: {os.path.basename(path)}")
-    return data
 
 
 def read_existing(root: Path, relative: str) -> bytes | None:
