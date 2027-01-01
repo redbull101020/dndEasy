@@ -10,11 +10,12 @@ from unittest.mock import patch
 from runtime_model import ValidationError, WriterBusy
 import snapshot
 from diagnostics import diagnose
-from state_commit import abort, begin, commit_intent, resolve_check
+from state_commit import _manifest_bytes, abort, apply_or_recover, begin, commit_intent, prepare, resolve_check
+from state_render import render
 from test_state_render import write_intent
 from test_v43_recovery import interrupt_before_replace
 from test_v432_workshops import initial, intent
-from test_validate_runtime import Fixture, ROOT, line, sha
+from test_validate_runtime import Fixture, ROOT, line, sha, transaction
 import transaction_store
 from v4_core import validate
 from workshop_render import submit
@@ -58,6 +59,97 @@ class TransferIntegrityTests(unittest.TestCase):
         with interrupt_before_replace(folder / name):
             commit_intent(self.root, tx)
         return folder, folder / (name + ".tmp-v4")
+
+    def test_empty_cancelled_intent_survives_locally_and_preserves_rolls_on_transfer(self):
+        for index in range(1, 4):
+            tx = f"{index:08d}"
+            folder = self.root / "transactions" / tx
+            if index == 3:
+                roll = resolve_check(self.root, tx, "roll-1", "1d20", "normal", 10, actor="pc-01")
+            else:
+                begin(self.root, tx)
+            (folder / "intent.json").touch(exist_ok=False)
+            if index == 2:  # Simulate an existing pre-RC 5 cancellation.
+                transaction_store.write_abort(self.root, folder, {"reason": "Отмена", "rolls": []})
+            else:
+                abort(self.root, folder, "Отмена")
+            self.assertTrue(diagnose(self.root)["can_continue"])
+        self.commit("00000004")
+        restored = self.round_trip()
+        self.assertEqual(validate(restored)["save_revision"], 6)
+        for index in range(1, 4):
+            relative = f"transactions/{index:08d}"
+            self.assertEqual((self.root / relative / "intent.json").read_bytes(), b"")
+            self.assertFalse((restored / relative / "intent.json").exists())
+            replay = abort(restored, restored / relative, "Отмена")
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["rolls"], [roll] if index == 3 else [])
+        self.assertEqual((restored / relative / "roll-01.json").read_bytes(),
+                         (self.root / relative / "roll-01.json").read_bytes())
+
+    def test_empty_second_draft_can_unblock_recovery_and_transfer(self):
+        tx = "00000001"
+        write_intent(self.fixture, tx, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+        with interrupt_before_replace(self.root / "characters/pc-01.md"):
+            commit_intent(self.root, tx)
+        other = self.root / "transactions/00000002"
+        other.mkdir()
+        (other / "intent.json").touch()
+        abort(self.root, other, "Отмена")
+        self.assertEqual(diagnose(self.root)["action"], "recover")
+        self.assertEqual(apply_or_recover(self.root, other.with_name(tx))["save_revision"], 6)
+        restored = self.round_trip()
+        self.assertTrue(commit_intent(restored, tx)["replayed"])
+        self.assertTrue(abort(restored, restored / "transactions" / other.name, "Отмена")["replayed"])
+        self.assertEqual(validate(restored)["save_revision"], 6)
+
+    def test_empty_cancelled_request_does_not_hide_an_empty_roll_receipt(self):
+        tx = "00000001"
+        folder = self.root / "transactions" / tx
+        resolve_check(self.root, tx, "roll-1", "1d20", "normal", 10, actor="pc-01")
+        (folder / "intent.json").touch()
+        abort(self.root, folder, "Отмена")
+        (folder / "roll-01.json").write_bytes(b"")
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        with self.assertRaises(ValidationError):
+            abort(self.root, folder, "Отмена")
+        with self.assertRaises(ValidationError):
+            snapshot.create_snapshot(self.root, self.destination)
+        self.assertFalse(self.destination.exists())
+
+    def test_empty_file_exemption_is_limited_to_an_unrendered_cancelled_intent(self):
+        folder = self.commit("00000001")
+        path = folder / "intent.json"
+        original = path.read_bytes()
+        path.write_bytes(b"")
+        with self.assertRaises(ValidationError):
+            snapshot.create_snapshot(self.root, self.destination)
+        path.write_bytes(original)
+        draft = folder.with_name("00000002")
+        write_intent(self.fixture, draft.name, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+        render(self.root, draft.name)
+        abort(self.root, draft, "Отмена")
+        (draft / "intent.json").write_bytes(b"")
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        self.assertTrue((draft / "render.json").exists())
+        with self.assertRaises(ValidationError):
+            snapshot.create_snapshot(self.root, self.destination)
+
+    def test_injected_empty_intent_is_rejected_on_import_even_with_matching_index(self):
+        begin(self.root, "00000001")
+        folder = self.root / "transactions/00000001"
+        abort(self.root, folder, "Отмена")
+        snapshot.create_snapshot(self.root, self.destination)
+        relative = "transactions/00000001/intent.json"
+        (self.destination / relative).touch()
+        index = self.destination / snapshot.INDEX
+        metadata = json.loads(index.read_bytes())
+        metadata["sha256"][relative] = sha("")
+        index.write_bytes(json.dumps(metadata).encode())
+        restored = self.destination.with_name("restored")
+        with self.assertRaises(ValidationError):
+            snapshot.restore_snapshot(self.template(), self.destination, restored)
+        self.assertFalse(restored.exists())
 
     def test_cancelled_draft_temporaries_survive_locally_and_do_not_trap_snapshots(self):
         before = (self.root / "SAVE.md").read_bytes()
@@ -218,6 +310,120 @@ class TransferIntegrityTests(unittest.TestCase):
             self.assertEqual(pending.read_bytes(), raw)
             pending.unlink()
         self.assertTrue(abort(self.root, folder, "Отмена")["replayed"])
+
+    def change_settings(self, tx):
+        state = validate(self.root)
+        revision = str(state["configuration_revision"] + 1)
+        text = (self.root / "CAMPAIGN.md").read_text(encoding="utf-8")
+        save = (self.root / "SAVE.md").read_text(encoding="utf-8")
+        folder = transaction(self.fixture, tx, {
+            "CAMPAIGN.md": line(line(text, "Configuration revision", revision), "Difficulty", "Высокая"),
+            "SAVE.md": line(line(save, "Save revision", str(state["save_revision"] + 1)),
+                            "Campaign configuration revision", revision),
+        }, "Смена сложности")
+        prepare(self.root, folder)
+        return apply_or_recover(self.root, folder)
+
+    def change_baseline(self, path):
+        receipt = json.loads(path.read_bytes())
+        old = receipt["baseline"]["CAMPAIGN.md"]
+        receipt["baseline"]["CAMPAIGN.md"] = ("1" if old[0] == "0" else "0") + old[1:]
+        raw = _manifest_bytes(receipt)
+        self.assertEqual(sum(a != b for a, b in zip(raw, path.read_bytes(), strict=True)), 1)
+        path.write_bytes(raw)
+        return receipt
+
+    def test_changed_temporary_settings_digest_blocks_abort_and_cancelled_export(self):
+        folder, temp = self.interrupted("00000001", "manifest.json")
+        original = temp.read_bytes()
+        self.change_baseline(temp)
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        with self.assertRaises(ValidationError):
+            abort(self.root, folder, "Отмена")
+        self.assertFalse((folder / "abort.json").exists())
+        temp.write_bytes(original)
+        abort(self.root, folder, "Отмена")
+        self.change_baseline(temp)
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        with self.assertRaises(ValidationError):
+            abort(self.root, folder, "Отмена")
+        self.reject("Campaign baseline")
+        self.assertTrue(temp.exists())
+
+    def test_settings_baseline_is_verified_for_latest_and_older_receipts(self):
+        tx = "00000009"
+        folder = self.commit(tx)
+        path = folder / "manifest.json"
+        original = path.read_bytes()
+        for later in (False, True):
+            if later:
+                self.commit("00000001")
+            with self.subTest(later=later):
+                self.change_baseline(path)
+                self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+                with self.assertRaises(ValidationError):
+                    apply_or_recover(self.root, folder)
+                with self.assertRaises(ValidationError):
+                    commit_intent(self.root, tx)
+                self.reject("Campaign baseline")
+                path.write_bytes(original)
+        changed = self.change_baseline(path)
+        path.write_bytes(original)
+        self.check_invalid_history(path.relative_to(self.root).as_posix(), [changed])
+
+    def test_settings_history_survives_revision_change_and_rejects_wrong_old_digest(self):
+        cancelled, temp = self.interrupted("00000007", "manifest.json")
+        abort(self.root, cancelled, "Отмена")
+        folder = self.commit("00000009")
+        self.change_settings("00000002")
+        self.commit("00000001")
+        self.assertTrue(diagnose(self.root)["can_continue"])
+        self.assertTrue(abort(self.root, cancelled, "Отмена")["replayed"])
+        restored = self.round_trip()
+        self.assertTrue(commit_intent(restored, folder.name)["replayed"])
+        self.assertTrue(abort(restored, restored / "transactions" / cancelled.name, "Отмена")["replayed"])
+        self.destination = self.destination.with_name("second")
+        for path in (folder / "manifest.json", temp):
+            with self.subTest(file=path.name):
+                original = path.read_bytes()
+                self.change_baseline(path)
+                self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+                with self.assertRaises(ValidationError):
+                    if path == temp:
+                        abort(self.root, cancelled, "Отмена")
+                    else:
+                        commit_intent(self.root, folder.name)
+                self.reject("Campaign baseline")
+                path.write_bytes(original)
+
+    def test_partial_settings_change_checks_old_and_new_revisions_during_recovery(self):
+        previous = self.commit("00000009")
+        tx = "00000002"
+        folder = previous.with_name(tx)
+        with interrupt_before_replace(self.root / "CAMPAIGN.md"):
+            self.change_settings(tx)
+        self.assertEqual(diagnose(self.root)["action"], "recover")
+        with interrupt_before_replace(folder / "status"):
+            apply_or_recover(self.root, folder)
+        self.assertEqual(diagnose(self.root)["action"], "recover")
+        path = previous / "manifest.json"
+        original = path.read_bytes()
+        self.change_baseline(path)
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        path.write_bytes(original)
+        self.assertEqual(apply_or_recover(self.root, folder)["save_revision"], 7)
+        restored = self.round_trip()
+        self.assertTrue(commit_intent(restored, previous.name)["replayed"])
+
+    def test_legacy_gap_does_not_bind_old_receipt_to_current_settings(self):
+        folder = self.commit("00000001")
+        self.change_settings("00000002")
+        # History can have gaps. No copy of configuration 2 remains.
+        shutil.rmtree(self.root / "transactions/00000002")
+        self.commit("00000003")
+        self.assertTrue(diagnose(self.root)["can_continue"])
+        restored = self.round_trip()
+        self.assertTrue(commit_intent(restored, folder.name)["replayed"])
 
     def test_old_receipt_must_match_its_own_save_not_the_current_one(self):
         folder = self.commit("00000002")

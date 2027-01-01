@@ -45,7 +45,7 @@ from transaction_store import (
     operation_status, pending_write, prepared_manifest, read_bounded, read_existing, read_json, read_status,
     serialized_writer, target_list, transaction_folder, tx_path, unfinished_transaction, write_abort, write_durable,
 )
-from runtime_model import check_pause_transition, check_stage_step, require
+from runtime_model import canonical_number, check_pause_transition, check_stage_step, require
 from v4_core import ValidationError, field, inventory_events, item_truth_definition, validate
 
 
@@ -278,13 +278,67 @@ def _old_copy_digest(root: Path, target: str, revision: int) -> str | None:
     return expected
 
 
-def _check_cancelled_draft(root: Path, folder: Path, status: str | None) -> None:
+class ConfigurationHistory:
+    """One settings digest per known revision, for the duration of a single audit."""
+
+    def __init__(self, root: Path):
+        current = read_bounded(canonical_path(root, "CAMPAIGN.md"))
+        self.latest = canonical_number(value(current, "Configuration revision"), "Configuration revision", "CAMPAIGN.md")
+        self.hashes = {self.latest: digest(current)}
+
+    def _record(self, revision: int, expected: str) -> None:
+        require(revision <= self.latest and self.hashes.setdefault(revision, expected) == expected,
+                "Campaign baseline differs from configuration history")
+
+    def check(self, manifest: dict, *, committed: bool) -> None:
+        revision = manifest["proposal"]["expected_configuration_revision"]
+        self._record(revision, manifest["baseline"]["CAMPAIGN.md"])
+        # An abandoned candidate did not change the configuration. Never use
+        # its proposed bytes as the reference for the following revision.
+        if committed and "CAMPAIGN.md" in manifest["files"]:
+            self._record(revision + 1, manifest["files"]["CAMPAIGN.md"]["new"])
+
+    @classmethod
+    def for_replay(cls, root: Path, manifest: dict) -> ConfigurationHistory:
+        """Single receipt lookup. Full audits already visit every receipt once."""
+        history = cls(root)
+        revision = manifest["proposal"]["expected_configuration_revision"]
+        if revision < history.latest:
+            # Legacy histories can have gaps. Only compare the same revision,
+            # including the old and new sides of a settings change.
+            for folder, status in iter_transaction_statuses(root):
+                if status not in {"committed", "prepared"}:
+                    continue
+                other = prepared_manifest(root, folder)
+                before = other["proposal"]["expected_configuration_revision"]
+                if before == revision:
+                    history.check(other, committed=False)
+                if "CAMPAIGN.md" in other["files"] and revision in (before, before + 1):
+                    version = "old" if revision == before else "new"
+                    copy = read_bounded(tx_path(root, folder, f"{version}/CAMPAIGN.md"))
+                    require(digest(copy) == other["files"]["CAMPAIGN.md"][version] and
+                            value(copy, "Configuration revision") == str(revision),
+                            "Campaign baseline differs from historical settings copy")
+                    history._record(revision, digest(copy))
+        return history
+
+
+def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
+                           configurations: ConfigurationHistory | None = None) -> None:
     """Only a verified unpublished draft can stay behind after cancellation.
 
     Never unlink evidence, publish a candidate, or waive a pending dice write.
     Older installations may have already cancelled and advanced the campaign.
     """
     name = draft_temporary(root, folder)
+    request = tx_path(root, folder, "intent.json")
+    if request.exists() and request.lstat().st_size == 0:
+        # A writer may have reserved the request but never written a byte.
+        # A rendered package, on the other hand, has lost its original input.
+        allowed = {"intent.json", "status", "abort.json", "status.tmp-v4", "abort.json.tmp-v4", "rolls.json"}
+        require(status in {None, "rolled", "aborted"} and name is None and
+                all(p.name in allowed or p.name.startswith("roll-") for p in folder.iterdir()),
+                "Empty intent conflicts with an existing draft")
     if name is None:
         return
     path = tx_path(root, folder, name)
@@ -301,6 +355,14 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None) -> None
                     and manifest["proposal"]["rolls"] == (rolls["rolls"] if rolls else []),
                     "Temporary manifest differs from recorded rolls")
             _verify_package_contents(root, folder, manifest)
+            if status == "aborted":
+                history = configurations or ConfigurationHistory.for_replay(root, manifest)
+                history.check(manifest, committed=False)
+            else:
+                current = ConfigurationHistory(root)
+                require(manifest["proposal"]["expected_configuration_revision"] == current.latest,
+                        "Campaign baseline revision changed during preparation")
+                current.check(manifest, committed=False)
         else:
             proposal = load_proposal(root, folder)
             target = name[4:]
@@ -331,7 +393,7 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None) -> None
         check_output(root, folder, name, prior, plan)
 
 
-def _verified_cancellation(root: Path, folder: Path) -> dict:
+def _verified_cancellation(root: Path, folder: Path, configurations: ConfigurationHistory | None = None) -> dict:
     """Verify the original cancellation, including any unpublished draft."""
     if any(tx_path(root, folder, name).exists() for name in
            ("manifest.json", "abort.json.tmp-v4", "status.tmp-v4")):
@@ -343,7 +405,7 @@ def _verified_cancellation(root: Path, folder: Path) -> dict:
     if (not isinstance(reason, str) or not reason.strip() or len(reason) > 1000 or
             original != {"reason": reason, "rolls": record["rolls"] if record else []}):
         raise ValidationError("Inconsistent cancellation record")
-    _check_cancelled_draft(root, folder, "aborted")
+    _check_cancelled_draft(root, folder, "aborted", configurations)
     return original
 
 
@@ -651,6 +713,7 @@ def _verify_package_contents(root: Path, folder: Path, manifest: dict) -> None:
 
 def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
     _verify_committed_package(root, folder, manifest)
+    ConfigurationHistory.for_replay(root, manifest).check(manifest, committed=True)
     current = validate(root)
     receipt = manifest["candidate"]
     if (receipt["campaign_id"] != current["campaign_id"] or

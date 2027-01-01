@@ -6,7 +6,7 @@ from pathlib import Path
 
 from runtime_model import (STAGES, ValidationError, WriterBusy, canonical_number, field,
                            pause_action, require)
-from state_commit import (_application_plan, _cancellation_plan, _check_roll_recovery,
+from state_commit import (ConfigurationHistory, _application_plan, _cancellation_plan, _check_roll_recovery,
                           _manifest_bytes, _preparation_plan, _verified_cancellation, _verify_committed_package)
 from transaction_checks import TX_ID, validate_rolls
 from transaction_rules import roll_publication_plan, save_sections
@@ -54,11 +54,13 @@ def _check_pending_cancel(root: Path, folder: Path, status: str | None) -> None:
         require(path.exists(), "Missing cancellation")
 
 
-def _check_commit(root: Path, folder: Path, position: dict, history: dict) -> None:
+def _check_commit(root: Path, folder: Path, position: dict, history: dict,
+                  configurations: ConfigurationHistory) -> None:
     # This optional audit is deliberately stricter than a normal turn. Verify
     # receipts against their own saved revisions, not the most recent sheet.
     manifest = prepared_manifest(root, folder)
     _verify_committed_package(root, folder, manifest)
+    configurations.check(manifest, committed=True)
     receipt = manifest["candidate"]
     revision = receipt["save_revision"]
     require(revision <= position["save_revision"] and revision not in history and
@@ -154,6 +156,7 @@ def _inspect(root: Path, identifier: str | None, report: dict) -> dict:
     directory = _safe_path(root, "transactions", directory=True)
     pending = []
     history = {}
+    configurations = ConfigurationHistory(root)
     selected = None
     for path in directory.iterdir():
         if not TX_ID.fullmatch(path.name):
@@ -165,9 +168,9 @@ def _inspect(root: Path, identifier: str | None, report: dict) -> dict:
         if path.name == identifier:
             selected = status or "open"
         if status == "committed":
-            _check_commit(root, folder, position, history)
+            _check_commit(root, folder, position, history, configurations)
         elif status == "aborted":
-            _verified_cancellation(root, folder)
+            _verified_cancellation(root, folder, configurations)
         else:
             pending.append((folder, status))
     report.update(transaction=identifier, transaction_status=selected)
@@ -181,6 +184,9 @@ def _inspect(root: Path, identifier: str | None, report: dict) -> dict:
         # During apply a mixed canonical tree is expected. Validate its exact
         # proposed overlay and each old/new file in _application_plan instead.
         state = None if status == "prepared" else validate(root, check_transactions=False)
+        if status == "prepared":
+            # The new settings may already be in place during partial apply.
+            configurations.check(prepared_manifest(root, folder), committed=False)
         return _pending(root, folder, status, state)
     if identifier and not selected:
         return _advice("inspect", "Операция с этим номером не найдена. Проверьте номер.", "VALIDATION")

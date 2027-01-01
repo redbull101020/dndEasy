@@ -21,21 +21,21 @@ from runtime_model import (ADVENTURE_ID, CAMPAIGN_ID, CHARACTER_ID, DIGEST, FORM
 BASE_FILES = ("CAMPAIGN.md", "SAVE.md", "AGENTS.md", "PROJECT_INSTRUCTIONS.md")
 BASE_DIRS = ("characters", "adventures", "transactions", "workshops", "references", "journal", "backups", "tools")
 REVIEWED_OPERATIONAL_SHA256 = {
-    "tools/diagnostics.py": "18b25f340397a9d5a0f1236a1fcc4ffd1b25888c2b7f80f2db250e64582b96dc",
+    "tools/diagnostics.py": "e2fe1a1237e15f1a7e9f8fd19c9f3f15b8acf92965a67fd33e54d89baf0fa8d1",
     "tools/level_up.py": "9a2e5668d7b0033520ea9df0bec18d3136e3f1280d4779cd3e0a045efa091c6c",
     "tools/workshop_character.py": "3f0ee341fce2855f98c4d0f94f9b5a624a7e14177c3daa9d52ad634c2f15e2cf",
     "tools/workshop_render.py": "616f33ef72b06ed4e112b89b8be66162dc70499335465c681ae4c5cbcbeb945a",
-    "SETUP_GUIDE.md": "2e0b3006e01af3645239a01bdac7ed3231c0599a0447cafef3580ca431659324",
+    "SETUP_GUIDE.md": "3e9d034cb1d58c80807803e052567be0fe55933c950159cea77e3ff578089bc2",
     "tools/cli_errors.py": "ed3a564d9c7d7135a3b33024f7f0e882a4f80810892566561b75b1b37da2c1d5",
     "tools/runtime_model.py": "dd31d7401e4a8539f3588474e22be904246e9c28c74fc99bbcd1f6f3fc18ab56",
     "tools/protocol.py": "4af6a1ceabc05fe5fc9e07c9dca57bf909da1d282c3b6017182a338706bf7d00",
-    "tools/snapshot.py": "dcae2c355991abf492c3762ed83f3c6d8c80c2c31871abe90c068d943b73c83d",
+    "tools/snapshot.py": "40f384896b27048bc68db4b0feccd3fdd7441f26886c69bdd3998af47aed4b63",
     "tools/transaction_store.py": "b35f74a223e394445e05540fa38e59368cb305bbe54ded2f6ee50209ff04ba36",
     "tools/transaction_rules.py": "69c8c241a4a363e64a9858eb9c73f9d063d4f5d0037585b1925c54151feffe16",
     "tools/transaction_checks.py": "cdec2102cd7dfc89caafbd38b89b2488cd83d615832e690a44bc43b8b314680c",
-    "AGENTS.md": "dafb13181e17745fb6165cf63d0ee67d9638d675436428be0748d829f107450e",
-    "PROJECT_INSTRUCTIONS.md": "3b38c76c014aa37bc506f09bebdae86e9ef4c814e2315d84ba2e66199792787e",
-    "workshops/COORDINATOR_GUIDE.md": "8c80a797d73b4f050ed30d629437db59535e0f0b1c3f00f6014ce4a0d0a3aeb5",
+    "AGENTS.md": "d64d9e44c9ae37b7908967ced6e29b3228a7e0e83f4a911ee9b9dbf44ce31602",
+    "PROJECT_INSTRUCTIONS.md": "ba330cd37e3fe5e4b39fd0e4443330da06b1c3ff5d2a059e54fce77b7dedc7d7",
+    "workshops/COORDINATOR_GUIDE.md": "b4c974cfa14ccf32db53e060c80a416465ddfbe2ff2e04795e583de4ec961ac3",
     "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
     "workshops/CHARACTER_GUIDE.md": "1ef999502323d29fc8da53c985baf21bb9ec80f074547a0b2173f7b6b04c3fa8",
     "workshops/NARRATIVE_GUIDE.md": "5dcdd90f3afc275abfda5a55663db87342641a806b92ed16fe73dffe62dcf2f7",
@@ -44,11 +44,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "0a26e87408d263729e0587a3cabd1f94892a1cd18cbe6777ce8193219d7fda9a",
+    "tools/state_commit.py": "058cdc4287446bb193f0ce34fea63fac42f5337041b565acc950fe1d71b05d1f",
     "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
     "tools/turn_context.py": "30e8253d89b84cf2fdca447c7f4af719a95eefbd5c5a69820cf047533de6c025",
     "tools/validate_runtime.py": "e8779fe628b42a7cb3afaa7f52b316c2c1d2d8d0f6972cf02040a84c425cf71a",
-    "tools/build_release.py": "5a06a9e8b3855a4cc24a814b368ca98e45f818f94bf378bfcd544e27a7032aa1",
+    "tools/build_release.py": "e6f156082d215ebcae6f186ff855c7f57475d9177ce17c56882054db6df3fc51",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -621,7 +621,8 @@ def _check_roll_authority(campaign: dict[str, str], *, writing_settings: bool) -
     # readable, but check the entire choice on every proposed configuration.
     explicit = any(token in method for token in ("roll", "брос", "куб"))
     if explicit or (writing_settings and re.search(
-            r"\b(?:[0-9]+\s*[dдк]\s*[0-9]+|[dдк][0-9]+|random\b|случайн\w*)", method)):
+            r"\b(?:(?:[0-9]+\s*[xх×]\s*)?(?:[0-9]+\s*[dдк]\s*[0-9]+|[dдк][0-9]+)"
+            r"|random\b|случайн\w*)", method)):
         require(field(campaign["Roll Policy"], "Roll authority", "CAMPAIGN.md") != "not-set",
                 "Random abilities need roll authority before creation")
 

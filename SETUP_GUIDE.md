@@ -10,7 +10,7 @@
 
 Партия: 1–12 героев, стартовый уровень 1–20, методы характеристик и HP, допустимые источники листов. Независимо от выбранного метода каждый PC получает фиксированные +2 к максимуму HP за каждый уровень; NPC и противники этот бонус не получают. Это правило V4 нужно сообщить игрокам, но повторно выбирать его величину не требуется. При случайном методе заранее согласуйте, кто бросает и что видно. Разные controller labels в одном чате не доказывают личность игроков.
 
-На этапе `new` передай в `campaign-initialize` словарь `fields` со значениями `Rules edition`, `Baseline reference`, `Baseline reference access`, `Lines`, `Veils`, `Ask-before topics`, `Stop/pause signal`, `Target party size`, `Starting level`, `Ability score method`, `HP method` и `Allowed character sources`. При случайных характеристиках, включая `4д6`, `4Д6` и `4 d 6`, согласуй и включи `Roll authority` до лора. Все значения строковые.
+На этапе `new` передай в `campaign-initialize` словарь `fields` со значениями `Rules edition`, `Baseline reference`, `Baseline reference access`, `Lines`, `Veils`, `Ask-before topics`, `Stop/pause signal`, `Target party size`, `Starting level`, `Ability score method`, `HP method` и `Allowed character sources`. При случайных характеристиках, включая `4д6`, `4Д6`, `4 d 6` и повторные серии `6х4д6`, `6x4d6`, `6×4д6`, согласуй и включи `Roll authority` до лора. Все значения строковые.
 
 Если источник локальный, перенеси `baseline_reference_sha256` из первого просмотра в `fields["Baseline reference SHA-256"]`. Ещё раз проверь черновик и согласуй источник до отправки. При изменении файла вернись к первому просмотру без отпечатка и запроси новое согласие.
 

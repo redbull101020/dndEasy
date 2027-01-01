@@ -21,7 +21,7 @@ import tempfile
 from pathlib import Path
 
 from build_release import PACKAGE_FILES
-from state_commit import _verified_cancellation, _verify_prepared_package
+from state_commit import ConfigurationHistory, _verified_cancellation, _verify_prepared_package
 from transaction_rules import check_receipt_save
 from transaction_store import (MANIFEST_LIMIT, iter_transaction_statuses, operation_status,
                                prepared_manifest, read_bounded, read_json, tx_path, writer_lock)
@@ -88,12 +88,11 @@ def _files(root: Path, *, snapshot: bool, directory: str = ""):
             _, identifier, member = name.split("/", 2)
             folder = root / "transactions" / identifier
             tx_path(root, folder, member)
-            if member.endswith(".tmp-v4"):
-                # A cancelled draft is never resumed. Preserve the temporary
-                # bytes at the source only. Never accept them from an import.
+            if member.endswith(".tmp-v4") or (member == "intent.json" and path.lstat().st_size == 0):
+                # Leave unpublished evidence at the source. _inventory verifies
+                # the entire cancellation before accepting the remaining files.
                 require(not snapshot and operation_status(root, folder) == "aborted",
                         f"Unexpected transaction entry: {name}")
-                _verified_cancellation(root, folder)
                 continue
         else:
             require(allowed_target(name) or re.fullmatch(r"journal/[0-9]+\.md", name),
@@ -111,6 +110,7 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
             _put(copy_to, name, raw)
     require({"CAMPAIGN.md", "SAVE.md"} <= hashes.keys(), "Missing campaign or save in snapshot")
     history = {}
+    configurations = ConfigurationHistory(root)
     for folder, status in iter_transaction_statuses(root):
         require(status in {"committed", "aborted"} and operation_status(root, folder) == status,
                 f"Unfinished transaction: {folder.name}")
@@ -137,8 +137,9 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
                     require(hashes.get(prefix + version + "/" + target) == expected,
                             f"Changed transaction copy: {folder.name}/{version}/{target}")
             _verify_prepared_package(root, folder, receipt)
+            configurations.check(receipt, committed=True)
         else:
-            _verified_cancellation(root, folder)
+            _verified_cancellation(root, folder, configurations)
     if state is not None:
         # A legacy history may start late or have gaps. Compare only known neighbours.
         for revision, pair in history.items():

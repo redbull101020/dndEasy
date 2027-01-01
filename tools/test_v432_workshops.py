@@ -144,7 +144,8 @@ class WorkshopTests(unittest.TestCase):
         state = self.start()
         before = self.files()
         for method in ("4d6 drop lowest", "3к6", "4д6", "4Д6", "4 d 6", "4 К 6",
-                       "4\u00a0Д\u00a06", "Случайная генерация", "random"):
+                       "4\u00a0Д\u00a06", "Случайная генерация", "random",
+                       "6х4д6", "6x4d6 drop lowest", "6×4д6", "6Х4К6", "6 X 4 d 6", "6xD6"):
             with self.subTest(method=method):
                 agreed = initial()
                 agreed["fields"]["Ability score method"] = method
@@ -156,6 +157,16 @@ class WorkshopTests(unittest.TestCase):
                 agreed["fields"]["Roll authority"] = "Ведущий"
                 plan = preview(self.root, intent(state, "campaign-initialize", agreed, False))
                 self.assertEqual(plan["workflow_stage"], "await-lore")
+
+    def test_repeated_dice_with_authority_and_fixed_scores_without_it(self):
+        state = self.start()
+        fixed = initial()
+        fixed["fields"]["Ability score method"] = "Фиксированная прибавка к 6 характеристикам"
+        self.assertEqual(preview(self.root, intent(state, "campaign-initialize", fixed, False))["status"], "PASS")
+        agreed = initial()
+        agreed["fields"].update({"Ability score method": "6х4д6", "Roll authority": "Ведущий"})
+        self.apply("campaign-initialize", agreed, "await-lore")
+        self.assertIn("- Roll authority: Ведущий", (self.root / "CAMPAIGN.md").read_text(encoding="utf-8"))
 
     def test_short_reference_access_reports_exact_value_without_writing(self):
         state = self.start()
