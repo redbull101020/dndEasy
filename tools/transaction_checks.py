@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 
-from dice import parse_expression
 from runtime_model import CHARACTER_ID, DIGEST, ValidationError
 
 
@@ -168,6 +167,9 @@ def expected_effect_event(transaction_id: str, operation: str, actor: str, item_
 
 def roll_audit(record: dict, transaction_id: str) -> dict[str, str]:
     """Canonical public or DM transition fields, derived only from sealed events."""
+    # A context-only history scan never needs the dice engine.
+    from dice import parse_expression
+
     audit = {}
     single = len(record["rolls"]) == 1
     for i, (roll, check) in enumerate(zip(record["rolls"], record["checks"])):

@@ -34,16 +34,17 @@ class TransactionScanTests(unittest.TestCase):
     def test_each_parent_checked_once_and_each_status_read_once_per_pass(self):
         folders = [self.transaction(i, b"committed\n") for i in range(1, 11)]
         calls = Counter()
-        original = Path.lstat
+        original = store.os.lstat
 
         def count(path):
-            calls[path] += 1
+            calls[Path(path)] += 1
             return original(path)
 
-        with patch.object(Path, "lstat", count), patch.object(store, "read_bounded", wraps=store.read_bounded) as read:
+        with patch.object(Path, "lstat", count), patch.object(store.os, "lstat", count), \
+                patch.object(store, "read_bounded", wraps=store.read_bounded) as read:
             self.assertEqual(self.scan(), dict.fromkeys(folders, "committed"))
         self.assertEqual(calls[self.directory], 1)
-        self.assertEqual(Counter(c.args[0] for c in read.call_args_list),
+        self.assertEqual(Counter(Path(c.args[0]) for c in read.call_args_list),
                          Counter(folder / "status" for folder in folders))
         for folder in folders:
             self.assertEqual(calls[folder], 1)
@@ -88,7 +89,7 @@ class TransactionScanTests(unittest.TestCase):
 
     def test_directory_reparse_and_linked_status_fail_before_open(self):
         folder = self.transaction(1, b"committed\n")
-        original = Path.lstat
+        original = store.os.lstat
         for target, mode, attrs, links in (
                 (self.directory, stat.S_IFDIR, 0x400, 1),
                 (folder, stat.S_IFDIR, 0x400, 1),
@@ -97,12 +98,13 @@ class TransactionScanTests(unittest.TestCase):
                 (folder / "status", stat.S_IFLNK, 0, 1),
                 (folder / "status", stat.S_IFREG, 0x400, 1)):
             def inspect(path):
-                if path == target:
+                if Path(path) == target:
                     return SimpleNamespace(st_mode=mode, st_file_attributes=attrs, st_nlink=links)
                 return original(path)
 
             with self.subTest(name=target.name), patch.object(Path, "lstat", inspect), \
-                    patch.object(Path, "open", side_effect=AssertionError("unsafe open")), \
+                    patch.object(store.os, "lstat", inspect), \
+                    patch.object(store.os, "open", side_effect=AssertionError("unsafe open")), \
                     self.assertRaises(ValidationError):
                 self.scan()
 

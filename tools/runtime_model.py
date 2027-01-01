@@ -63,9 +63,16 @@ def _sections(text: str, title: str, headings: tuple[str, ...], relative: str) -
 
 
 def field(text: str, key: str, relative: str) -> str:
-    values = re.findall(rf"(?m)^- {re.escape(key)}:[ \t]*(.*)$", text)
-    require(len(values) == 1, f"Field {key} occurs {len(values)} times: {relative}")
-    value = values[0].strip()
+    # Field names are literal, and only LF starts a new Markdown line.
+    # Avoid compiling a separate regex per key on every CLI invocation.
+    prefix = f"- {key}:"
+    marker = "\n" + prefix
+    first = text.startswith(prefix)
+    count = int(first) + text.count(marker)
+    require(count == 1, f"Field {key} occurs {count} times: {relative}")
+    start = len(prefix) if first else text.index(marker) + len(marker)
+    end = text.find("\n", start)
+    value = text[start:end if end != -1 else None].strip()
     require(value != "" and len(value) <= 8192, f"Empty or oversized {key}: {relative}")
     return value
 

@@ -39,9 +39,37 @@ class TransactionStoreTests(unittest.TestCase):
         path = self.folder / "rolls.json"
         with path.open("wb") as stream:
             stream.truncate(store.JSON_LIMIT + 1)
-        with patch.object(Path, "open", side_effect=AssertionError("unbounded read")):
+        with patch.object(os, "open", side_effect=AssertionError("unbounded read")):
             with self.assertRaisesRegex(ValidationError, "oversized"):
                 store.read_json(path)
+
+    def test_same_size_replacement_between_stat_and_open_is_rejected(self):
+        path = self.folder / "status"
+        path.write_bytes(b"preparing\n")
+        other = self.folder / "replacement"
+        other.write_bytes(b"committed\n")
+        original = os.open
+
+        def swap(name, flags):
+            other.replace(path)
+            return original(name, flags)
+
+        with patch.object(os, "open", swap), patch.object(os, "read", side_effect=AssertionError("unsafe read")):
+            with self.assertRaisesRegex(ValidationError, "changed before reading"):
+                store.read_bounded(path, store.STATUS_LIMIT)
+
+    def test_changed_length_and_io_failure_close_the_handle(self):
+        path = self.folder / "status"
+        path.write_bytes(b"committed\n")
+        for result, error in ((b"committed", ValidationError), (b"committed\nx", ValidationError),
+                              (OSError("read failure"), OSError)):
+            with self.subTest(result=result), patch.object(os, "read", side_effect=[result]) as read:
+                with self.assertRaises(error):
+                    store.read_bounded(path, store.STATUS_LIMIT)
+                fd, size = read.call_args.args
+                self.assertEqual(size, len(b"committed\n") + 1)
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
 
     def test_nested_duplicate_keys_nonfinite_numbers_and_invalid_encoding(self):
         for raw in (b'{"outer":{"a":true,"a":false}}', b'{"x":NaN}', b'{"x":Infinity}',
@@ -129,7 +157,7 @@ class TransactionStoreTests(unittest.TestCase):
             link.symlink_to(destination, target_is_directory=True)
         try:
             self.assertTrue(link.is_junction() if os.name == "nt" else link.is_symlink())
-            with patch.object(Path, "open", side_effect=AssertionError("unexpected file access")):
+            with store.writer_lock(self.root), patch.object(os, "open", side_effect=AssertionError("unexpected file access")):
                 with self.assertRaisesRegex(ValidationError, "Symlink or reparse"):
                     store.read_status(self.root, self.folder)
                 with self.assertRaisesRegex(ValidationError, "Symlink or reparse"):

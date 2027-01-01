@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-from transaction_store import iter_transaction_statuses, read_bounded
+from transaction_store import read_bounded, unfinished_transaction
 from runtime_model import (ADVENTURE_ID, CAMPAIGN_ID, CHARACTER_ID, DIGEST, FORMAT_VERSION,
                            MAX_TEXT_BYTES, RECENT_CONTEXT_MAX_CHARS, REPARSE, STAGES,
                            ValidationError, _sections, allowed_target, canonical_number, field, require, section_bodies, timestamp)
@@ -27,15 +27,15 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/workshop_render.py": "6a901839a1096b7107cbcb712d8e5a36869cdd4e1818f77099dbe227e887c60d",
     "SETUP_GUIDE.md": "0248d13ae5671751f3353f4402ab28d95c6926e6c8efc6fbb48ab8e41698e87a",
     "tools/cli_errors.py": "ed3a564d9c7d7135a3b33024f7f0e882a4f80810892566561b75b1b37da2c1d5",
-    "tools/runtime_model.py": "9c6011e1c18d04d7d29bce00468c7353594ce8d084fe19f2d30a996421da2793",
+    "tools/runtime_model.py": "dd31d7401e4a8539f3588474e22be904246e9c28c74fc99bbcd1f6f3fc18ab56",
     "tools/protocol.py": "4af6a1ceabc05fe5fc9e07c9dca57bf909da1d282c3b6017182a338706bf7d00",
     "tools/snapshot.py": "f0f85ec1b7091d083bbee1873a70e594fb4d43de8fa7fe5e3c13c9237707603e",
-    "tools/transaction_store.py": "c8eed5a88db80661863db6eafa21bc173b624caa9cf32fc97c837375422cdcb0",
+    "tools/transaction_store.py": "090602581cbb40d6e3b2ab5b0d022f1ac8224aa059447d82f00918cfc0224658",
     "tools/transaction_rules.py": "69c8c241a4a363e64a9858eb9c73f9d063d4f5d0037585b1925c54151feffe16",
-    "tools/transaction_checks.py": "2e8d2af61e4c5ed5430b38a6c015fbc39e7a142a0fb65ffc21ae077e74d28a52",
-    "AGENTS.md": "2f8be1a6e97d9fe25d4f42411871d953042eca67ad06ced726f8394a13c45d13",
-    "PROJECT_INSTRUCTIONS.md": "16d61f523a9419b0615a7356d1d0c8b56be31f3c4c41c82b6e05b412720ba64e",
-    "workshops/COORDINATOR_GUIDE.md": "7b1dfb4d39c8c0e681070f17b27111e4c6228b251e705d556a71a28ba19019e8",
+    "tools/transaction_checks.py": "cdec2102cd7dfc89caafbd38b89b2488cd83d615832e690a44bc43b8b314680c",
+    "AGENTS.md": "29693697ad71efe585bc99c5a71a0057a6447fdacb59835c29f1db9835d9c0c2",
+    "PROJECT_INSTRUCTIONS.md": "720acb97cb491e12adfbe3cf9c5b32a8596d83894e5bc7d6c35d4d646f821053",
+    "workshops/COORDINATOR_GUIDE.md": "c1c5aec39acab30a177217dfa0d1812af257f536f357c041656663c51ae187b4",
     "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
     "workshops/CHARACTER_GUIDE.md": "1ef999502323d29fc8da53c985baf21bb9ec80f074547a0b2173f7b6b04c3fa8",
     "workshops/NARRATIVE_GUIDE.md": "5dcdd90f3afc275abfda5a55663db87342641a806b92ed16fe73dffe62dcf2f7",
@@ -48,7 +48,7 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
     "tools/turn_context.py": "30e8253d89b84cf2fdca447c7f4af719a95eefbd5c5a69820cf047533de6c025",
     "tools/validate_runtime.py": "e8779fe628b42a7cb3afaa7f52b316c2c1d2d8d0f6972cf02040a84c425cf71a",
-    "tools/build_release.py": "931d6b12d50779468b33a25f8abf22695ba31374f18c4bce9fa98b33798c5fce",
+    "tools/build_release.py": "c53434197d66209995515831da2a267ce04f46e8a0e8f750225ef5e5033adef2",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -588,6 +588,9 @@ def _safe_path(root: Path, relative: str, *, directory: bool = False, allow_miss
     return current
 
 
+_UNSAFE_TEXT = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069\u200b-\u200d\ufeff]")
+
+
 def _read(root: Path, relative: str, overrides: dict[str, bytes], *, required: bool = True) -> bytes | None:
     if relative in overrides:
         _safe_path(root, relative, allow_missing=True)
@@ -603,9 +606,7 @@ def _read(root: Path, relative: str, overrides: dict[str, bytes], *, required: b
         text = data.decode("utf-8")
     except UnicodeDecodeError as error:
         raise ValidationError(f"Invalid UTF-8: {relative}") from error
-    require(not any((ord(character) < 32 and character not in {"\n", "\t"}) or ord(character) == 127 or
-                    character in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200c\u200d\ufeff"
-                    for character in text) and "\r" not in text, f"Unsafe control/invisible character: {relative}")
+    require(_UNSAFE_TEXT.search(text) is None, f"Unsafe control/invisible character: {relative}")
     return data
 
 
@@ -916,8 +917,8 @@ def _validate_scenes(section: str, characters: dict[str, dict[str, object]], sta
 
 
 def _check_unfinished_transactions(root: Path) -> None:
-    for candidate, status in iter_transaction_statuses(root):
-        require(status in {"committed", "aborted"}, f"Unfinished transaction: {candidate.name}")
+    candidate = unfinished_transaction(root)
+    require(candidate is None, f"Unfinished transaction: {candidate}")
 
 
 def _linked_document(root: Path, relative: str, overlay: dict[str, bytes], metadata: str,

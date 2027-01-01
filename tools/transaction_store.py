@@ -28,10 +28,12 @@ ABORT_LIMIT = 64 * 1024
 STATUS_LIMIT = 32
 # Bound both the number of simultaneous file opens and queued work. Small
 # campaigns and non-Windows filesystems keep the streaming, single-thread scan.
-_STATUS_WORKERS = 6 if os.name == "nt" else 1
+_STATUS_WORKERS = 4 if os.name == "nt" else 1
 _STATUS_BATCH = 384
-_STATUS_CHUNK = 16
+_STATUS_CHUNK = 48
 _PARALLEL_THRESHOLD = 96
+_READ_FLAGS = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+               getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
 WRITER_TIMEOUT = 15.0
 _writer = threading.local()
 SERVICE_NAMES = frozenset({"status", "abort.json", "intent.json", "proposal.json", "manifest.json",
@@ -152,19 +154,24 @@ def canonical_path(root: Path, relative: str) -> Path:
     return _checked(root, relative)
 
 
-def read_bounded(path: Path, limit: int = MAX_TEXT_BYTES) -> bytes:
+def read_bounded(path: Path | str, limit: int = MAX_TEXT_BYTES) -> bytes:
     """Limit the actual read too, even if a file grows after the size check."""
-    info = path.lstat()
+    info = os.lstat(path)
     if not _regular(info) or not 0 < info.st_size <= limit:
-        raise ValidationError(f"Missing, linked, empty or oversized file: {path.name}")
-    with path.open("rb") as stream:
-        current = os.fstat(stream.fileno())
+        raise ValidationError(f"Missing, linked, empty or oversized file: {os.path.basename(path)}")
+    # Read directly into bytes. Even a tiny status would otherwise allocate
+    # a buffered stream and probe for EOF a second time on every pass.
+    fd = os.open(path, _READ_FLAGS)
+    try:
+        current = os.fstat(fd)
         if (not _regular(current) or not os.path.samestat(info, current) or
                 current.st_size != info.st_size):
-            raise ValidationError(f"File changed before reading: {path.name}")
-        data = stream.read(info.st_size + 1)
+            raise ValidationError(f"File changed before reading: {os.path.basename(path)}")
+        data = os.read(fd, info.st_size + 1)
+    finally:
+        os.close(fd)
     if len(data) != info.st_size:
-        raise ValidationError(f"File changed while reading: {path.name}")
+        raise ValidationError(f"File changed while reading: {os.path.basename(path)}")
     return data
 
 
@@ -216,14 +223,18 @@ def read_json(path: Path, limit: int = JSON_LIMIT) -> dict:
     return load_json(read_bounded(path, limit), path.name)
 
 
+def _parse_status(raw: bytes, identifier: str) -> str:
+    value = raw.strip()
+    if value not in {b"rolled", b"preparing", b"prepared", b"committed", b"aborted"}:
+        raise ValidationError(f"Invalid transaction status: {identifier}")
+    return value.decode("ascii")
+
+
 def read_status(root: Path, folder: Path) -> str | None:
     path = tx_path(root, folder, "status")
     if not path.exists():
         return None
-    raw = read_bounded(path, STATUS_LIMIT)
-    if raw.strip() not in {b"rolled", b"preparing", b"prepared", b"committed", b"aborted"}:
-        raise ValidationError(f"Invalid transaction status: {folder.name}")
-    return raw.strip().decode("ascii")
+    return _parse_status(read_bounded(path, STATUS_LIMIT), folder.name)
 
 
 def operation_status(root: Path, folder: Path) -> str | None:
@@ -235,42 +246,40 @@ def operation_status(root: Path, folder: Path) -> str | None:
     return status
 
 
-def _scan_status(folder: Path) -> tuple[Path, str | None]:
+def _scan_status(folder: os.DirEntry[str]) -> tuple[str, str | None]:
     # Never rely on cached DirEntry attributes. read_bounded checks the final
     # component separately and verifies the opened file's identity with fstat.
-    info = folder.lstat()
+    info = os.lstat(folder.path)
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE:
         raise ValidationError(f"Symlink or reparse point is forbidden: {folder.name}")
     if not stat.S_ISDIR(info.st_mode):
         raise ValidationError(f"Expected a transaction directory: {folder.name}")
     try:
-        raw = read_bounded(folder / "status", STATUS_LIMIT).strip()
+        raw = read_bounded(folder.path + os.sep + "status", STATUS_LIMIT)
     except FileNotFoundError:
-        return folder, None
-    if raw not in {b"rolled", b"preparing", b"prepared", b"committed", b"aborted"}:
-        raise ValidationError(f"Invalid transaction status: {folder.name}")
-    status = raw.decode("ascii")
+        return folder.path, None
+    status = _parse_status(raw, folder.name)
     if status == "aborted":
         try:
-            record = read_json(folder / "abort.json", ABORT_LIMIT)
+            record = read_json(Path(folder.path) / "abort.json", ABORT_LIMIT)
         except FileNotFoundError:
             raise ValidationError(f"Aborted transaction has no reason: {folder.name}") from None
         if (set(record) != {"reason", "rolls"} or not isinstance(record["reason"], str) or
                 not record["reason"].strip() or len(record["reason"]) > 1000):
             raise ValidationError(f"Invalid abort record: {folder.name}")
         validate_rolls(record["rolls"])
-    return folder, status
+    return folder.path, status
 
 
-def _scan_chunk(folders: tuple[Path, ...]) -> list[tuple[Path, str | None]]:
+def _scan_chunk(folders: tuple[os.DirEntry[str], ...]) -> list[tuple[str, str | None]]:
     return list(map(_scan_status, folders))
 
 
-def iter_transaction_statuses(root: Path) -> Iterator[tuple[Path, str | None]]:
+def _iter_status_paths(root: Path) -> Iterator[tuple[str, str | None]]:
     """Read fresh statuses at every boundary, overlapping only independent I/O."""
     directory = _checked(root, "transactions", directory=True, missing=False)
     with os.scandir(directory) as entries:
-        folders = (directory / entry.name for entry in entries if TX_ID.fullmatch(entry.name))
+        folders = (entry for entry in entries if TX_ID.fullmatch(entry.name))
         if _STATUS_WORKERS == 1:
             yield from map(_scan_status, folders)
             return
@@ -288,10 +297,18 @@ def iter_transaction_statuses(root: Path) -> Iterator[tuple[Path, str | None]]:
                 batch = list(islice(folders, _STATUS_BATCH))
 
 
+def iter_transaction_statuses(root: Path) -> Iterator[tuple[Path, str | None]]:
+    for folder, status in _iter_status_paths(root):
+        yield Path(folder), status
+
+
 def unfinished_transaction(root: Path, current: Path | None = None) -> str | None:
-    for other, status in iter_transaction_statuses(root):
-        if other != current and status not in {"committed", "aborted"}:
-            return other.name
+    # Most entries are committed. Only materialize paths for possible blockers.
+    for folder, status in _iter_status_paths(root):
+        if status not in {"committed", "aborted"}:
+            other = Path(folder)
+            if other != current:
+                return other.name
     return None
 
 

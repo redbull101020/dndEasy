@@ -13,6 +13,19 @@ from v4_core import CHARACTER_SECTIONS, SAVE_SECTIONS, parse_reward_item_truths,
 
 
 class Runtime422Tests(unittest.TestCase):
+    def test_field_matches_exact_lf_delimited_keys_and_rejects_duplicates(self):
+        key = "HP (current / max)"
+        entry = f"- {key}:\t 11 / 12  "
+        prose = f"См. {entry}\u2028{entry}\n - {key}: 1\n- HP: 2"
+        for text in (entry, entry + "\n" + prose, prose + "\n" + entry, "\n" + entry + "\n"):
+            self.assertEqual(field(text, key, "sheet"), "11 / 12")
+        for count, text in ((0, prose), (2, entry + "\n" + entry), (3, ("\n" + entry) * 3)):
+            with self.assertRaisesRegex(ValidationError, f"occurs {count} times"):
+                field(text, key, "sheet")
+        for value in ("\t ", "я" * 8193):
+            with self.assertRaisesRegex(ValidationError, "Empty or oversized"):
+                field(f"- {key}:{value}\n- AC: 19", key, "sheet")
+
     def fixture(self, stage="playing", **kwargs):
         fixture = Fixture(stage, **kwargs)
         self.addCleanup(fixture.close)

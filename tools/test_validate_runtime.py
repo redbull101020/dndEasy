@@ -14,7 +14,7 @@ from pathlib import Path
 from state_commit import (_persist_roll, abort, apply_or_recover, gp, prepare, recorded_rolls,
                           roll_once, value)
 from state_render import audited_transition
-from v4_core import RECENT_CONTEXT_MAX_CHARS, REVIEWED_OPERATIONAL_SHA256, ValidationError, validate
+from v4_core import RECENT_CONTEXT_MAX_CHARS, REVIEWED_OPERATIONAL_SHA256, ValidationError, _read, validate
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -462,6 +462,15 @@ def equip_hidden_curse(fixture: Fixture, *, removal_mode: str = "automatic", rem
 
 
 class RuntimeV4Tests(unittest.TestCase):
+    def test_document_character_filter_preserves_boundaries(self):
+        allowed = "Путь\tк замку\n \u200a\u200e\u2029\u202f\u2065\u206a".encode()
+        self.assertEqual(_read(ROOT, "SAVE.md", {"SAVE.md": allowed}), allowed)
+        forbidden = [n for n in range(32) if n not in (9, 10)]
+        forbidden.extend([127, 0xfeff, *range(0x200b, 0x200e), *range(0x202a, 0x202f), *range(0x2066, 0x206a)])
+        for code in forbidden:
+            with self.subTest(code=code), self.assertRaisesRegex(ValidationError, "Unsafe control"):
+                _read(ROOT, "SAVE.md", {"SAVE.md": allowed + chr(code).encode()})
+
     def test_actual_coordinator_workshop_transitions(self) -> None:
         steps = (("new", "await-lore"), ("await-lore", "await-characters"),
                  ("await-characters", "await-story"), ("await-story", "await-final-settings"),

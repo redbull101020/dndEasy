@@ -35,7 +35,8 @@ class HistoryPathTests(unittest.TestCase):
         status.write_bytes(b"committed\n")
         with patch.object(store, "read_bounded", wraps=store.read_bounded) as read:
             build_context(game.root, "turn", actor="pc-01")
-        self.assertEqual([c.args[0] for c in read.call_args_list if c.args[0].name == "status"], [status])
+        paths = [Path(c.args[0]) for c in read.call_args_list]
+        self.assertEqual([p for p in paths if p.name == "status"], [status])
 
 
 class HistoryTests(unittest.TestCase):
@@ -57,13 +58,27 @@ class HistoryTests(unittest.TestCase):
                             ("_STATUS_CHUNK", 2), ("_PARALLEL_THRESHOLD", 4)):
             self.enterContext(patch.object(store, name, value))
 
+    def test_committed_history_uses_one_bounded_read_per_status(self):
+        original = os.read
+        sizes = []
+
+        def read(fd, size):
+            sizes.append(size)
+            return original(fd, size)
+
+        with patch.object(os, "read", read), patch.object(
+                store, "Path", side_effect=AssertionError("built a path for a committed transaction")):
+            self.assertIsNone(store.unfinished_transaction(self.root))
+        self.assertEqual(sizes, [len(b"committed\n") + 1] * len(self.previous))
+
     def test_fresh_roll_reads_history_once_and_each_write_boundary_checks_again(self):
         read = store.read_bounded
         visits = []
 
         def count(path, *args, **kwargs):
-            if path.name == "status" and path.parent != self.current:
-                visits.append(path)
+            target = Path(path)
+            if target.name == "status" and target.parent != self.current:
+                visits.append(target)
             return read(path, *args, **kwargs)
 
         def check(passes):
@@ -150,16 +165,16 @@ class HistoryTests(unittest.TestCase):
 
     def test_parallel_reader_preserves_file_and_cancellation_checks(self):
         status = self.previous[-1]
-        original = Path.lstat
+        original = os.lstat
         for target, mode, attributes, links in (
                 (status.parent, stat.S_IFDIR, 0x400, 1), (status.parent, stat.S_IFLNK, 0, 1),
                 (status, stat.S_IFREG, 0, 2), (status, stat.S_IFREG, 0x400, 1)):
             def inspect(path):
-                if path == target:
+                if Path(path) == target:
                     return SimpleNamespace(st_mode=mode, st_file_attributes=attributes, st_nlink=links)
                 return original(path)
 
-            with self.subTest(target=target), patch.object(Path, "lstat", inspect):
+            with self.subTest(target=target), patch.object(os, "lstat", inspect):
                 with self.assertRaises(ValidationError):
                     store.unfinished_transaction(self.root)
         for raw in (b"", b"finished", b"x" * (store.STATUS_LIMIT + 1), b"aborted\n"):
