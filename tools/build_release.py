@@ -23,7 +23,7 @@ from transaction_store import read_bounded
 from v4_core import _safe_path, validate
 
 
-ARCHIVE_NAME = "GPT-DND-Runtime-v4.3.0-rc.5-2027-01-01.zip"
+ARCHIVE_NAME = "GPT-DND-Runtime-v4.3.0-rc.6-2027-01-01.zip"
 CHECKSUM_NAME = ARCHIVE_NAME.removesuffix(".zip") + ".sha256"
 ZIP_TIMESTAMP = (2027, 1, 1, 0, 0, 0)
 

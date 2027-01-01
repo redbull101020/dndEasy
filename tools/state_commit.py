@@ -45,8 +45,8 @@ from transaction_store import (
     operation_status, pending_write, prepared_manifest, read_bounded, read_existing, read_json, read_status,
     serialized_writer, target_list, transaction_folder, tx_path, unfinished_transaction, write_abort, write_durable,
 )
-from runtime_model import canonical_number, check_pause_transition, check_stage_step, require
-from v4_core import ValidationError, field, inventory_events, item_truth_definition, validate
+from runtime_model import check_pause_transition, check_stage_step, require
+from v4_core import ValidationError, field, inventory_events, item_truth_definition, parse_campaign, validate
 
 
 def _require_single_writer(root: Path, folder: Path) -> None:
@@ -283,7 +283,7 @@ class ConfigurationHistory:
 
     def __init__(self, root: Path):
         current = read_bounded(canonical_path(root, "CAMPAIGN.md"))
-        self.latest = canonical_number(value(current, "Configuration revision"), "Configuration revision", "CAMPAIGN.md")
+        _, self.latest = parse_campaign(current.decode("utf-8"))
         self.hashes = {self.latest: digest(current)}
 
     def _record(self, revision: int, expected: str) -> None:
@@ -298,15 +298,25 @@ class ConfigurationHistory:
         if committed and "CAMPAIGN.md" in manifest["files"]:
             self._record(revision + 1, manifest["files"]["CAMPAIGN.md"]["new"])
 
+    def check_cancelled_roll(self, record: dict) -> None:
+        # Cancelling discards the outcome, not the independently sealed baseline.
+        self._record(record["configuration_revision"], record["baseline"]["CAMPAIGN.md"])
+
     @classmethod
-    def for_replay(cls, root: Path, manifest: dict) -> ConfigurationHistory:
+    def for_replay(cls, root: Path, selected: Path, revision: int) -> ConfigurationHistory:
         """Single receipt lookup. Full audits already visit every receipt once."""
         history = cls(root)
-        revision = manifest["proposal"]["expected_configuration_revision"]
         if revision < history.latest:
             # Legacy histories can have gaps. Only compare the same revision,
             # including the old and new sides of a settings change.
             for folder, status in iter_transaction_statuses(root):
+                if folder == selected:
+                    continue
+                if status == "aborted":
+                    # Pass the same accumulator so a cancelled receipt never
+                    # starts another replay scan. Only its baseline is evidence.
+                    _verified_cancellation(root, folder, history)
+                    continue
                 if status not in {"committed", "prepared"}:
                     continue
                 other = prepared_manifest(root, folder)
@@ -316,11 +326,42 @@ class ConfigurationHistory:
                 if "CAMPAIGN.md" in other["files"] and revision in (before, before + 1):
                     version = "old" if revision == before else "new"
                     copy = read_bounded(tx_path(root, folder, f"{version}/CAMPAIGN.md"))
-                    require(digest(copy) == other["files"]["CAMPAIGN.md"][version] and
-                            value(copy, "Configuration revision") == str(revision),
+                    _, copy_revision = parse_campaign(copy.decode("utf-8"))
+                    require(digest(copy) == other["files"]["CAMPAIGN.md"][version] and copy_revision == revision,
                             "Campaign baseline differs from historical settings copy")
                     history._record(revision, digest(copy))
         return history
+
+
+def _check_cancelled_render(root: Path, folder: Path, temporary: str | None) -> None:
+    """Verify completed outputs and any published part of a replacement render."""
+    from state_render import check_output, compact_json, load_intent, render_history
+
+    records = {"render.json", "render-pending.json"}
+    if temporary is None and not any(tx_path(root, folder, key).exists() for key in records):
+        # Older proposals have neither a request nor a render record.
+        require(not (tx_path(root, folder, "intent.json").exists() and
+                     tx_path(root, folder, "proposal.json").exists()), "Missing render record")
+        return
+    _, raw = load_intent(root, folder)
+    # render_history checks every file of the completed render. During a
+    # rerender the remaining files may still contain the previous bytes.
+    prior, plan = render_history(root, folder, digest(raw))
+    if plan is not None:
+        for output, expected in plan["files"].items():
+            path = check_output(root, folder, output, prior, plan)
+            if temporary == "render.json":
+                # Publication of the final receipt starts after all outputs.
+                require(path.exists() and digest(read_bounded(path)) == expected,
+                        "Unfinished output at render publication")
+    if temporary is None:
+        return
+    require(plan is not None, "Missing interrupted render plan")
+    if temporary in records:
+        require(pending_write(tx_path(root, folder, temporary), compact_json(plan)),
+                "Changed temporary render record")
+    else:
+        require(temporary in plan["files"], "Unowned temporary render output")
 
 
 def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
@@ -340,6 +381,7 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
                 all(p.name in allowed or p.name.startswith("roll-") for p in folder.iterdir()),
                 "Empty intent conflicts with an existing draft")
     if name is None:
+        _check_cancelled_render(root, folder, None)
         return
     path = tx_path(root, folder, name)
     temp = tx_path(root, folder, name + ".tmp-v4")
@@ -356,7 +398,8 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
                     "Temporary manifest differs from recorded rolls")
             _verify_package_contents(root, folder, manifest)
             if status == "aborted":
-                history = configurations or ConfigurationHistory.for_replay(root, manifest)
+                revision = manifest["proposal"]["expected_configuration_revision"]
+                history = configurations or ConfigurationHistory.for_replay(root, folder, revision)
                 history.check(manifest, committed=False)
             else:
                 current = ConfigurationHistory(root)
@@ -364,6 +407,7 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
                         "Campaign baseline revision changed during preparation")
                 current.check(manifest, committed=False)
         else:
+            _check_cancelled_render(root, folder, None)
             proposal = load_proposal(root, folder)
             target = name[4:]
             require(target in target_list(proposal), "Unexpected temporary backup")
@@ -371,9 +415,9 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
             require(digest(read_bounded(temp)) == expected, "Temporary backup differs from the original")
         return
 
-    from state_render import check_output, compact_json, load_intent, render_history
     if name == "intent.json":
         from protocol import validate_intent
+        from state_render import compact_json
         from workshop_render import workshop
         allowed = {temp.name, "status", "abort.json", "abort.json.tmp-v4", "status.tmp-v4"}
         require(status in {None, "aborted"} and all(p.name in allowed for p in folder.iterdir()),
@@ -383,14 +427,7 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
         require(workshop(intent) and pending_write(path, compact_json(intent)), "Invalid workshop draft")
         return
     require(status in {None, "rolled", "aborted"}, "Unexpected render file")
-    _, raw = load_intent(root, folder)
-    prior, plan = render_history(root, folder, digest(raw))
-    require(plan is not None, "Missing interrupted render plan")
-    if name in {"render-pending.json", "render.json"}:
-        require(pending_write(path, compact_json(plan)), "Changed temporary render record")
-    else:
-        require(name in plan["files"], "Unowned temporary render output")
-        check_output(root, folder, name, prior, plan)
+    _check_cancelled_render(root, folder, name)
 
 
 def _verified_cancellation(root: Path, folder: Path, configurations: ConfigurationHistory | None = None) -> dict:
@@ -405,6 +442,10 @@ def _verified_cancellation(root: Path, folder: Path, configurations: Configurati
     if (not isinstance(reason, str) or not reason.strip() or len(reason) > 1000 or
             original != {"reason": reason, "rolls": record["rolls"] if record else []}):
         raise ValidationError("Inconsistent cancellation record")
+    if record is not None:
+        if configurations is None:
+            configurations = ConfigurationHistory.for_replay(root, folder, record["configuration_revision"])
+        configurations.check_cancelled_roll(record)
     _check_cancelled_draft(root, folder, "aborted", configurations)
     return original
 
@@ -713,7 +754,8 @@ def _verify_package_contents(root: Path, folder: Path, manifest: dict) -> None:
 
 def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
     _verify_committed_package(root, folder, manifest)
-    ConfigurationHistory.for_replay(root, manifest).check(manifest, committed=True)
+    revision = manifest["proposal"]["expected_configuration_revision"]
+    ConfigurationHistory.for_replay(root, folder, revision).check(manifest, committed=True)
     current = validate(root)
     receipt = manifest["candidate"]
     if (receipt["campaign_id"] != current["campaign_id"] or

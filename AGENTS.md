@@ -1,4 +1,4 @@
-# GPT D&D Campaign Runtime V4.3 RC 5 — контракт ведущего
+# GPT D&D Campaign Runtime V4.3 RC 6 — контракт ведущего
 
 ## Режим и доверие
 

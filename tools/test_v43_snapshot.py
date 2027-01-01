@@ -14,11 +14,11 @@ from state_commit import _manifest_bytes, abort, apply_or_recover, begin, commit
 from state_render import render
 from test_state_render import write_intent
 from test_v43_recovery import interrupt_before_replace
-from test_v432_workshops import initial, intent
+from test_v432_workshops import adventure, hero, initial, intent, lore, settings, story
 from test_validate_runtime import Fixture, ROOT, line, sha, transaction
 import transaction_store
 from v4_core import validate
-from workshop_render import submit
+from workshop_render import preview, submit
 
 
 class TransferIntegrityTests(unittest.TestCase):
@@ -150,6 +150,77 @@ class TransferIntegrityTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             snapshot.restore_snapshot(self.template(), self.destination, restored)
         self.assertFalse(restored.exists())
+
+    def rendered_draft(self, tx):
+        write_intent(self.fixture, tx, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+        render(self.root, tx)
+        return self.root / "transactions" / tx
+
+    def test_rendered_outputs_checked_before_and_after_cancellation(self):
+        for index, name in enumerate(("new/SAVE.md", "new/characters/pc-01.md", "proposal.json"), 1):
+            with self.subTest(output=name):
+                folder = self.rendered_draft(f"{index:08d}")
+                path = folder / name
+                raw = path.read_bytes()
+                for cancelled in (False, True):
+                    if cancelled:
+                        abort(self.root, folder, "Отмена")
+                    path.write_bytes(raw + b" ")
+                    with self.assertRaises(ValidationError):
+                        abort(self.root, folder, "Отмена")
+                    self.assertEqual((folder / "abort.json").exists(), cancelled)
+                    self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+                    with self.assertRaises(ValidationError):
+                        snapshot.create_snapshot(self.root, self.destination)
+                    self.assertFalse(self.destination.exists())
+                    self.assertEqual(path.read_bytes(), raw + b" ")
+                    path.write_bytes(raw)
+                self.assertTrue(abort(self.root, folder, "Отмена")["replayed"])
+        restored = self.round_trip()
+        self.assertTrue(diagnose(restored)["can_continue"])
+
+    def test_cancelled_render_rejects_damaged_output_on_restore_with_matching_index(self):
+        folder = self.rendered_draft("00000001")
+        abort(self.root, folder, "Отмена")
+        snapshot.create_snapshot(self.root, self.destination)
+        name = "transactions/00000001/new/SAVE.md"
+        path = self.destination / name
+        path.write_bytes(path.read_bytes() + b" ")
+        index = self.destination / snapshot.INDEX
+        metadata = json.loads(index.read_bytes())
+        metadata["sha256"][name] = sha(path.read_text(encoding="utf-8"))
+        index.write_bytes(json.dumps(metadata).encode())
+        restored = self.destination.with_name("restored")
+        with self.assertRaises(ValidationError):
+            snapshot.restore_snapshot(self.template(), self.destination, restored)
+        self.assertFalse(restored.exists())
+
+    def test_pending_render_checks_published_outputs_alongside_unfinished_write(self):
+        folder, temp = self.interrupted("00000001", "new/characters/pc-01.md")
+        proposal = folder / "proposal.json"
+        raw = proposal.read_bytes()
+        proposal.write_bytes(raw + b" ")
+        with self.assertRaises(ValidationError):
+            abort(self.root, folder, "Отмена")
+        self.assertTrue(temp.exists())
+        proposal.write_bytes(raw)
+        abort(self.root, folder, "Отмена")
+        restored = self.round_trip()
+        self.assertTrue(abort(restored, restored / "transactions" / folder.name, "Отмена")["replayed"])
+
+    def test_interrupted_rerender_can_cancel_with_both_old_and_planned_outputs(self):
+        tx = "00000001"
+        folder = self.rendered_draft(tx)
+        request = folder / "intent.json"
+        data = json.loads(request.read_bytes())
+        data["mutations"][0]["value"] = -2
+        request.write_bytes(json.dumps(data).encode())
+        with interrupt_before_replace(folder / "new/characters/pc-01.md"):
+            render(self.root, tx)
+        abort(self.root, folder, "Отмена")
+        self.assertTrue(diagnose(self.root)["can_continue"])
+        restored = self.round_trip()
+        self.assertTrue(abort(restored, restored / "transactions" / tx, "Отмена")["replayed"])
 
     def test_cancelled_draft_temporaries_survive_locally_and_do_not_trap_snapshots(self):
         before = (self.root / "SAVE.md").read_bytes()
@@ -311,13 +382,66 @@ class TransferIntegrityTests(unittest.TestCase):
             pending.unlink()
         self.assertTrue(abort(self.root, folder, "Отмена")["replayed"])
 
-    def change_settings(self, tx):
+    def test_final_workshop_prose_cannot_shadow_configuration_metadata(self):
+        self.fixture = Fixture()
+        self.addCleanup(self.fixture.close)
+        self.root = self.fixture.root
+        final = settings()
+        final["house_rules"] = "- Configuration revision: 2"
+        final["rulings"] = "- Configuration revision: архив"
+        for index, (op, data) in enumerate((
+                ("campaign-initialize", initial(1)), ("lore-approve", lore()),
+                ("characters-approve", {"heroes": [hero("pc-01", "Астра")]}),
+                ("story-approve", story()), ("adventure-approve", adventure("pc-01")),
+                ("settings-finalize", final)), 1):
+            state = validate(self.root)
+            tx = f"{index:08d}"
+            request = intent(state, op, data)
+            self.assertEqual(preview(self.root, intent(state, op, data, False))["save_revision"], index)
+            self.assertEqual(submit(self.root, tx, request)["save_revision"], index)
+        self.assertEqual(validate(self.root)["workflow_stage"], "playable")
+        self.assertTrue(submit(self.root, tx, request)["replayed"])
+        self.assertTrue(diagnose(self.root)["can_continue"])
+        restored = self.round_trip()
+        self.assertTrue(submit(restored, tx, request)["replayed"])
+        self.assertEqual((restored / "CAMPAIGN.md").read_bytes(), (self.root / "CAMPAIGN.md").read_bytes())
+
+    def test_metadata_spacing_is_preserved_across_settings_changes_and_transfer(self):
+        for i, spacing in enumerate(("3", "  4", " 5 ", "\t6"), 1):
+            with self.subTest(spacing=spacing):
+                tx = f"{i:08d}"
+                self.change_settings(tx, spacing)
+                self.assertTrue(diagnose(self.root)["can_continue"])
+                self.assertTrue(apply_or_recover(self.root, self.root / "transactions" / tx)["replayed"])
+        restored = self.round_trip()
+        for i in range(1, 5):
+            relative = Path("transactions") / f"{i:08d}"
+            self.assertTrue(apply_or_recover(restored, restored / relative)["replayed"])
+            for version in ("old", "new"):
+                name = relative / version / "CAMPAIGN.md"
+                self.assertEqual((restored / name).read_bytes(), (self.root / name).read_bytes())
+
+    def test_duplicate_configuration_revision_inside_metadata_still_fails(self):
+        path = self.root / "CAMPAIGN.md"
+        key = b"- Configuration revision: 2"
+        path.write_bytes(path.read_bytes().replace(key, key + b"\n" + key))
+        with self.assertRaisesRegex(ValidationError, "Configuration revision"):
+            validate(self.root)
+        self.assertFalse(diagnose(self.root)["can_continue"])
+        self.reject("Configuration revision")
+
+    def change_settings(self, tx, spacing=None):
         state = validate(self.root)
         revision = str(state["configuration_revision"] + 1)
         text = (self.root / "CAMPAIGN.md").read_text(encoding="utf-8")
         save = (self.root / "SAVE.md").read_text(encoding="utf-8")
+        key = "- Configuration revision:"
+        previous = next(row for row in text.splitlines() if row.startswith(key))
+        number = spacing if spacing is not None else " " + revision
+        self.assertEqual(number.strip(), revision)
+        campaign = line(text.replace(previous, key + number, 1), "Difficulty", "Высокая")
         folder = transaction(self.fixture, tx, {
-            "CAMPAIGN.md": line(line(text, "Configuration revision", revision), "Difficulty", "Высокая"),
+            "CAMPAIGN.md": campaign,
             "SAVE.md": line(line(save, "Save revision", str(state["save_revision"] + 1)),
                             "Campaign configuration revision", revision),
         }, "Смена сложности")
@@ -414,6 +538,54 @@ class TransferIntegrityTests(unittest.TestCase):
         self.assertEqual(apply_or_recover(self.root, folder)["save_revision"], 7)
         restored = self.round_trip()
         self.assertTrue(commit_intent(restored, previous.name)["replayed"])
+
+    def check_cancelled_evidence_across_gap(self, tx):
+        cancelled = self.root / "transactions" / tx
+        abort(self.root, cancelled, "Отмена")
+        history = self.commit("00000002")
+        self.change_settings("00000003")
+        # The only independent record of revision 2 is in a cancelled package.
+        shutil.rmtree(self.root / "transactions/00000003")
+        self.assertTrue(diagnose(self.root)["can_continue"])
+        self.assertTrue(abort(self.root, cancelled, "Отмена")["replayed"])
+        self.assertTrue(commit_intent(self.root, history.name)["replayed"])
+        path = history / "manifest.json"
+        raw = path.read_bytes()
+        self.change_baseline(path)
+        with self.assertRaisesRegex(ValidationError, "Campaign baseline"):
+            apply_or_recover(self.root, history)
+        with self.assertRaisesRegex(ValidationError, "Campaign baseline"):
+            commit_intent(self.root, history.name)
+        with self.assertRaisesRegex(ValidationError, "Campaign baseline"):
+            abort(self.root, cancelled, "Отмена")
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        self.reject("Campaign baseline")
+        path.write_bytes(raw)
+        restored = self.round_trip()
+        self.assertTrue(commit_intent(restored, history.name)["replayed"])
+        self.assertTrue(abort(restored, restored / "transactions" / tx, "Отмена")["replayed"])
+
+    def test_cancelled_roll_remains_evidence_across_legacy_gap(self):
+        tx = "00000001"
+        resolve_check(self.root, tx, "roll-1", "1d20", "normal", 10, actor="pc-01")
+        self.check_cancelled_evidence_across_gap(tx)
+
+    def test_cancelled_manifest_remains_evidence_across_legacy_gap(self):
+        tx = "00000009"  # Also exercise the opposite directory order.
+        self.interrupted(tx, "manifest.json")
+        self.check_cancelled_evidence_across_gap(tx)
+
+    def test_cancelled_roll_conflicts_with_unrevisioned_settings_change(self):
+        tx = "00000001"
+        folder = self.root / "transactions" / tx
+        resolve_check(self.root, tx, "roll-1", "1d20", "normal", 10, actor="pc-01")
+        abort(self.root, folder, "Отмена")
+        path = self.root / "CAMPAIGN.md"
+        path.write_bytes(line(path.read_text(encoding="utf-8"), "Difficulty", "Высокая").encode())
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        with self.assertRaisesRegex(ValidationError, "Campaign baseline"):
+            abort(self.root, folder, "Отмена")
+        self.reject("Campaign baseline")
 
     def test_legacy_gap_does_not_bind_old_receipt_to_current_settings(self):
         folder = self.commit("00000001")

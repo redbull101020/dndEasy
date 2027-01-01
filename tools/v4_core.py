@@ -33,9 +33,9 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/transaction_store.py": "b35f74a223e394445e05540fa38e59368cb305bbe54ded2f6ee50209ff04ba36",
     "tools/transaction_rules.py": "69c8c241a4a363e64a9858eb9c73f9d063d4f5d0037585b1925c54151feffe16",
     "tools/transaction_checks.py": "cdec2102cd7dfc89caafbd38b89b2488cd83d615832e690a44bc43b8b314680c",
-    "AGENTS.md": "d64d9e44c9ae37b7908967ced6e29b3228a7e0e83f4a911ee9b9dbf44ce31602",
-    "PROJECT_INSTRUCTIONS.md": "ba330cd37e3fe5e4b39fd0e4443330da06b1c3ff5d2a059e54fce77b7dedc7d7",
-    "workshops/COORDINATOR_GUIDE.md": "b4c974cfa14ccf32db53e060c80a416465ddfbe2ff2e04795e583de4ec961ac3",
+    "AGENTS.md": "601f03d63942f77ade2407856fd4d336d83f1550327f9b46e110d61c7bdadf35",
+    "PROJECT_INSTRUCTIONS.md": "d55b56bf7ca39b0aa39c4ce26ae85de04a588df08c68441d6f5bcc9d622b5bdc",
+    "workshops/COORDINATOR_GUIDE.md": "9886925e7e3cfdc48d3fa76fc323c732ce97ac024bbc295b79dfe15882865da5",
     "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
     "workshops/CHARACTER_GUIDE.md": "1ef999502323d29fc8da53c985baf21bb9ec80f074547a0b2173f7b6b04c3fa8",
     "workshops/NARRATIVE_GUIDE.md": "5dcdd90f3afc275abfda5a55663db87342641a806b92ed16fe73dffe62dcf2f7",
@@ -44,11 +44,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "058cdc4287446bb193f0ce34fea63fac42f5337041b565acc950fe1d71b05d1f",
+    "tools/state_commit.py": "80737958aa1438e55f817e1c7aad1a77c936bbf8d7e9aa81cf90b4a34eb3fbdd",
     "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
     "tools/turn_context.py": "30e8253d89b84cf2fdca447c7f4af719a95eefbd5c5a69820cf047533de6c025",
     "tools/validate_runtime.py": "e8779fe628b42a7cb3afaa7f52b316c2c1d2d8d0f6972cf02040a84c425cf71a",
-    "tools/build_release.py": "e6f156082d215ebcae6f186ff855c7f57475d9177ce17c56882054db6df3fc51",
+    "tools/build_release.py": "fdf8052f09268af51a69ab350e107fe8bb764c11ec598c22b01a9135ff72ec25",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -615,6 +615,14 @@ def _text(root: Path, relative: str, overrides: dict[str, bytes], *, required: b
     return data.decode("utf-8") if data is not None else None
 
 
+def parse_campaign(text: str) -> tuple[dict[str, str], int]:
+    """Read the revision only from Metadata, including when checking historical bytes."""
+    sections = _sections(text, "Campaign", CAMPAIGN_SECTIONS, "CAMPAIGN.md")
+    key = "Configuration revision"
+    revision = canonical_number(field(sections["Metadata"], key, "CAMPAIGN.md"), key, "CAMPAIGN.md")
+    return sections, revision
+
+
 def _check_roll_authority(campaign: dict[str, str], *, writing_settings: bool) -> None:
     method = field(campaign["Character Creation"], "Ability score method", "CAMPAIGN.md").casefold()
     # Older unfinished setups could defer authority for shorthand. Keep them
@@ -1131,7 +1139,7 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
     campaign_text = _text(root, "CAMPAIGN.md", overlay)
     save_text = _text(root, "SAVE.md", overlay)
     assert campaign_text is not None and save_text is not None
-    campaign = _sections(campaign_text, "Campaign", CAMPAIGN_SECTIONS, "CAMPAIGN.md")
+    campaign, config_rev = parse_campaign(campaign_text)
     save = _sections(save_text, "Save", SAVE_SECTIONS, "SAVE.md")
     cmeta, smeta = campaign["Metadata"], save["Metadata"]
     require(field(campaign["Character Creation"], "Player character HP bonus per level", "CAMPAIGN.md") ==
@@ -1140,7 +1148,6 @@ def validate(root: Path, *, turn: bool = False, overrides: dict[str, bytes] | No
     require(field(smeta, "Format version", "SAVE.md") == str(FORMAT_VERSION), "Save is not v4")
     campaign_id = field(cmeta, "Campaign ID", "CAMPAIGN.md")
     require(field(smeta, "Campaign ID", "SAVE.md") == campaign_id, "Campaign ID mismatch")
-    config_rev = canonical_number(field(cmeta, "Configuration revision", "CAMPAIGN.md"), "Configuration revision", "CAMPAIGN.md")
     save_rev = canonical_number(field(smeta, "Save revision", "SAVE.md"), "Save revision", "SAVE.md")
     applied_rev = canonical_number(field(smeta, "Campaign configuration revision", "SAVE.md"), "Campaign configuration revision", "SAVE.md")
     require(applied_rev <= config_rev, "Save applies future configuration")
