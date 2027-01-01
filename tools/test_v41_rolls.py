@@ -39,6 +39,69 @@ class DurableRollTests(unittest.TestCase):
         return {"type": "paid-reroll", "origin_transaction": "00000001", "actor": "pc-01",
                 "resolution": "r-1", "new_outcome_gp_effect": 0, "new_outcome_gp_reason": "Без дохода"}
 
+    def test_paid_result_cannot_be_aborted_or_drawn_again(self):
+        self.scene()
+        result = self.reroll()
+        folder = self.package.with_name("00000002")
+        receipt = (folder / "roll-01.json").read_bytes()
+        with self.assertRaisesRegex(ValidationError, "reroll"):
+            commit.abort(self.root, folder, "Отмена")
+        self.assertFalse((folder / "abort.json").exists())
+        with mock.patch("state_commit.dice_roll", side_effect=AssertionError("second draw")):
+            with self.assertRaises(ValidationError):
+                commit.resolve_check(self.root, "00000003", "roll-3", "1d20+2", "normal", 14,
+                                     "00000001", "pc-01", "r-1")
+            self.assertEqual(self.reroll(), result)
+            write_intent(self.fixture, folder.name, mechanic=self.fee())
+            commit.commit_intent(self.root, folder.name)
+            self.assertTrue(commit.commit_intent(self.root, folder.name)["replayed"])
+        self.assertEqual((folder / "roll-01.json").read_bytes(), receipt)
+        self.assertEqual(self.sheet.read_bytes().count(b"kind=reroll-fee; gp=-10"), 1)
+
+    def test_identification_reroll_must_finish_with_its_original_dice(self):
+        acquire_unknown_item(self.fixture)
+        commit.resolve_check(self.root, "00000002", "roll-1", "1d20+3", "normal", 100, actor="pc-01",
+                             resolution="r-1", check_type="item-identification")
+        write_intent(self.fixture, "00000002", mechanic={
+            "type": "item-identification", "mode": "check", "actor": "pc-01", "item": "item-0001",
+            "approach": "arcana-study", "check": "Интеллект (Магия)", "modifier": 3, "dc": 100,
+            "outcome": "failure", "resolution": "r-1"})
+        commit.commit_intent(self.root, "00000002")
+        folder = self.package.with_name("00000003")
+        args = (self.root, folder.name, "roll-2", "1d20+3", "normal", 100, "00000002", "pc-01", "r-1")
+        roll = commit.resolve_check(*args)
+        with self.assertRaisesRegex(ValidationError, "reroll"):
+            commit.abort(self.root, folder, "Отмена")
+        self.assertEqual(commit.resolve_check(*args), roll)
+        write_intent(self.fixture, folder.name, mechanic={
+            "type": "item-identification-reroll", "origin_transaction": "00000002", "actor": "pc-01",
+            "item": "item-0001", "resolution": "r-1", "outcome": "failure"})
+        commit.commit_intent(self.root, folder.name)
+        self.assertEqual(commit.gp(self.sheet.read_bytes()), 10)
+
+    def test_status_whitespace_cannot_enable_new_dice_for_either_entry(self):
+        for stage, status in (("playing", "paused"), ("complete", "ended")):
+            for raw in (status, " " + status, status + " ", "\t" + status):
+                game = Fixture(stage)
+                self.addCleanup(game.close)
+                save = game.root / "SAVE.md"
+                with self.subTest(raw=raw), mock.patch("state_commit.dice_roll", side_effect=AssertionError("draw")):
+                    save.write_bytes(line(save.read_text("utf-8"), "Campaign status", raw).encode())
+                    self.assertEqual(commit.validate(game.root)["campaign_status"], status)
+                    folder = game.root / "transactions/00000001"
+                    with self.assertRaisesRegex(ValidationError, status):
+                        commit.resolve_check(game.root, folder.name, "roll-1", "1d20", "normal", 10)
+                    with self.assertRaisesRegex(ValidationError, status):
+                        commit.roll_once(game.root, folder, "roll-1", "1d20", "normal", 10, None, "pc-01", "r-1")
+                    self.assertFalse(folder.exists())
+
+    def test_original_receipt_still_readable_during_pause(self):
+        roll = self.scene()
+        write_intent(self.fixture, "00000002", mutations=[{"op": "campaign-pause"}])
+        commit.commit_intent(self.root, "00000002")
+        with mock.patch("state_commit.dice_roll", side_effect=AssertionError("redraw during pause")):
+            self.assertEqual(self.first(), roll)
+
     def test_scene_only_roll_and_paid_reroll_have_verified_audit(self):
         original = self.sheet.read_bytes()
         first = self.scene(actor="pc-01")

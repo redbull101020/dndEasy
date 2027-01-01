@@ -6,7 +6,7 @@ from pathlib import Path
 
 from runtime_model import (STAGES, ValidationError, WriterBusy, canonical_number, field,
                            pause_action, require)
-from state_commit import (ConfigurationHistory, _application_plan, _cancellation_plan, _check_roll_recovery,
+from state_commit import (ReceiptHistory, _application_plan, _cancellation_plan, _check_roll_recovery,
                           _manifest_bytes, _preparation_plan, _verified_cancellation, _verify_committed_package)
 from transaction_checks import TX_ID, validate_rolls
 from transaction_rules import roll_publication_plan, save_sections
@@ -34,7 +34,7 @@ def _position(root: Path) -> tuple[dict, dict]:
 
     public = {"workflow_stage": stage, "save_revision": number("Save revision"),
               "configuration_revision": number("Campaign configuration revision")}
-    return public, {**public, "campaign_id": field(meta, "Campaign ID", "SAVE.md"), "save_hash": digest(save)}
+    return public, {**public, "campaign_id": field(meta, "Campaign ID", "SAVE.md")}
 
 
 def _check_pending_cancel(root: Path, folder: Path, status: str | None) -> None:
@@ -54,26 +54,15 @@ def _check_pending_cancel(root: Path, folder: Path, status: str | None) -> None:
         require(path.exists(), "Missing cancellation")
 
 
-def _check_commit(root: Path, folder: Path, position: dict, history: dict,
-                  configurations: ConfigurationHistory) -> None:
+def _check_commit(root: Path, folder: Path, position: dict, history: ReceiptHistory) -> None:
     # This optional audit is deliberately stricter than a normal turn. Verify
     # receipts against their own saved revisions, not the most recent sheet.
     manifest = prepared_manifest(root, folder)
     _verify_committed_package(root, folder, manifest)
-    configurations.check(manifest, committed=True)
+    history.check(manifest, committed=True)
     receipt = manifest["candidate"]
-    revision = receipt["save_revision"]
-    require(revision <= position["save_revision"] and revision not in history and
-            receipt["configuration_revision"] <= position["configuration_revision"] and
+    require(receipt["configuration_revision"] <= position["configuration_revision"] and
             receipt["campaign_id"] == position["campaign_id"], "Unrelated receipt")
-    pair = manifest["files"]["SAVE.md"]
-    if revision == position["save_revision"]:
-        require(pair["new"] == position["save_hash"], "Changed latest save")
-    if revision - 1 in history:
-        require(history[revision - 1]["new"] == pair["old"], "Broken save chain")
-    if revision + 1 in history:
-        require(pair["new"] == history[revision + 1]["old"], "Broken save chain")
-    history[revision] = pair
 
 
 def _check_preparing(root: Path, folder: Path) -> None:
@@ -155,8 +144,7 @@ def _inspect(root: Path, identifier: str | None, report: dict) -> dict:
     report.update(counters)
     directory = _safe_path(root, "transactions", directory=True)
     pending = []
-    history = {}
-    configurations = ConfigurationHistory(root)
+    history = ReceiptHistory(root)
     selected = None
     for path in directory.iterdir():
         if not TX_ID.fullmatch(path.name):
@@ -168,9 +156,9 @@ def _inspect(root: Path, identifier: str | None, report: dict) -> dict:
         if path.name == identifier:
             selected = status or "open"
         if status == "committed":
-            _check_commit(root, folder, position, history, configurations)
+            _check_commit(root, folder, position, history)
         elif status == "aborted":
-            _verified_cancellation(root, folder, configurations)
+            _verified_cancellation(root, folder, history)
         else:
             pending.append((folder, status))
     report.update(transaction=identifier, transaction_status=selected)
@@ -186,7 +174,7 @@ def _inspect(root: Path, identifier: str | None, report: dict) -> dict:
         state = None if status == "prepared" else validate(root, check_transactions=False)
         if status == "prepared":
             # The new settings may already be in place during partial apply.
-            configurations.check(prepared_manifest(root, folder), committed=False)
+            history.check(prepared_manifest(root, folder), committed=False)
         return _pending(root, folder, status, state)
     if identifier and not selected:
         return _advice("inspect", "Операция с этим номером не найдена. Проверьте номер.", "VALIDATION")

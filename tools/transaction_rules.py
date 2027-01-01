@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from protocol import RECEIPT, validate_node
+from runtime_model import canonical_number
 from transaction_checks import (REROLL_TYPES, check_inventory_step, effect_available, expected_effect_event,
                                 expected_roll_expression, inventory_triggers, operation_event, roll_audit,
                                 validate_inventory_operation)
@@ -41,7 +42,7 @@ def _roll_gp(sheet: bytes | None) -> int | None:
 
 
 def transition(data: bytes) -> dict[str, str]:
-    parts = [part.strip() for part in value(data, "Last transition").split(";")]
+    parts = [part.strip() for part in save_field(data, "Last transition").split(";")]
     pairs = [part.split("=", 1) for part in parts]
     if any(len(pair) != 2 or not pair[0] or not pair[1] for pair in pairs):
         raise ValidationError("Last transition must contain exact key=value fields")
@@ -82,6 +83,15 @@ def _check_inventory_scope(root: Path, overlays: dict[str, bytes], actors, *, cl
 
 def save_sections(data: bytes) -> dict[str, str]:
     return _sections(data.decode("utf-8"), "Save", SAVE_SECTIONS, "SAVE.md")
+
+
+def save_field(data: bytes, key: str) -> str:
+    """Match the validator's section and whitespace rules without rewriting the document."""
+    return field(save_sections(data)["Metadata"], key, "SAVE.md")
+
+
+def save_number(data: bytes, key: str) -> int:
+    return canonical_number(save_field(data, key), key, "SAVE.md")
 
 
 def check_receipt_save(root: Path, folder: Path, manifest: dict) -> None:
@@ -285,7 +295,7 @@ def _check_roll_baseline(root: Path, record: dict) -> None:
     save = read_existing(root, "SAVE.md")
     if save is None or record["baseline"] != {name: digest(read_existing(root, name)) for name in ("CAMPAIGN.md", "SAVE.md")}:
         raise ValidationError("Recorded roll baseline changed")
-    if revisions != (int(value(save, "Campaign configuration revision")), int(value(save, "Save revision"))):
+    if revisions != (save_number(save, "Campaign configuration revision"), save_number(save, "Save revision")):
         raise ValidationError("Recorded roll revision changed")
     for check in record["checks"]:
         if check["actor"] is not None:
@@ -329,7 +339,7 @@ def _reroll_context(root: Path, origin: str, actor: str | None, resolution: str 
     record = recorded_rolls(root, origin_folder)
     if (not record or len(record["rolls"]) != 1 or current.get("roll") != record["rolls"][0]["id"] or
             manifest["files"]["SAVE.md"]["new"] != digest(save) or
-            manifest["candidate"].get("save_revision") != int(value(save, "Save revision"))):
+            manifest["candidate"].get("save_revision") != save_number(save, "Save revision")):
         raise ValidationError("Origin roll does not match the immediately preceding saved transition")
     check, roll = record["checks"][0], record["rolls"][0]
     if (check["actor"] != actor or check["resolution"] != resolution or check["gp"] is None or
@@ -1003,9 +1013,10 @@ def _check_adventure_close(context: MechanicContext) -> None:
     if set(mechanic) != {"type", "adventure_id", "result"}:
         raise ValidationError("Invalid adventure-close mechanic fields")
     adventure_id, result = mechanic["adventure_id"], mechanic["result"]
-    if result not in {"success", "failure", "abandon"} or value(baseline_save, "Active adventure") != adventure_id:
+    if result not in {"success", "failure", "abandon"} or save_field(baseline_save, "Active adventure") != adventure_id:
         raise ValidationError("Only active adventure may be closed")
-    if value(next_save, "Active adventure") != "none" or value(next_save, "Workflow stage") not in {"between-adventures", "complete"}:
+    if (save_field(next_save, "Active adventure") != "none" or
+            save_field(next_save, "Workflow stage") not in {"between-adventures", "complete"}):
         raise ValidationError("Adventure closure did not clear active stage")
     if not re.search(rf"(?m)^- Adventure: {re.escape(adventure_id)} \| result: {result} \| reward: granted \|", next_save.decode("utf-8")):
         raise ValidationError("Adventure reward ledger missing")
@@ -1125,7 +1136,7 @@ def _check_unrolled_transition(save: bytes) -> None:
     # Existing free-form legacy transitions remain valid, as does an explicit roll=none.
     dice_fields = {"roll", "old-roll", "origin-tx", "reroll-cost", "check-type", "dice-mode",
                    "expression", "raw", "modifier", "total"}
-    for part in value(save, "Last transition").split(";"):
+    for part in save_field(save, "Last transition").split(";"):
         key, separator, raw = part.strip().partition("=")
         if not separator:
             continue

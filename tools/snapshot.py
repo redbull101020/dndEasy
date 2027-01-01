@@ -21,7 +21,7 @@ import tempfile
 from pathlib import Path
 
 from build_release import PACKAGE_FILES
-from state_commit import ConfigurationHistory, _verified_cancellation, _verify_prepared_package
+from state_commit import ReceiptHistory, _verified_cancellation, _verify_prepared_package
 from transaction_rules import check_receipt_save
 from transaction_store import (MANIFEST_LIMIT, iter_transaction_statuses, operation_status,
                                prepared_manifest, read_bounded, read_json, tx_path, writer_lock)
@@ -109,8 +109,7 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
         if copy_to is not None:
             _put(copy_to, name, raw)
     require({"CAMPAIGN.md", "SAVE.md"} <= hashes.keys(), "Missing campaign or save in snapshot")
-    history = {}
-    configurations = ConfigurationHistory(root)
+    history = ReceiptHistory(root)
     for folder, status in iter_transaction_statuses(root):
         require(status in {"committed", "aborted"} and operation_status(root, folder) == status,
                 f"Unfinished transaction: {folder.name}")
@@ -125,10 +124,7 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
                         candidate["save_revision"] <= state["save_revision"] and
                         candidate["configuration_revision"] <= state["configuration_revision"],
                         f"Invalid transaction receipt: {folder.name}")
-                revision = candidate["save_revision"]
-                require(revision not in history, f"Duplicate committed save revision: {revision}")
                 check_receipt_save(root, folder, receipt)
-                history[revision] = receipt["files"]["SAVE.md"]
             # Legacy proposals have neither an intent nor its digest.
             require(hashes.get(prefix + "intent.json") == receipt.get("intent_sha256"),
                     f"Changed transaction intent: {folder.name}")
@@ -137,17 +133,9 @@ def _inventory(root: Path, *, snapshot: bool, copy_to: Path | None = None,
                     require(hashes.get(prefix + version + "/" + target) == expected,
                             f"Changed transaction copy: {folder.name}/{version}/{target}")
             _verify_prepared_package(root, folder, receipt)
-            configurations.check(receipt, committed=True)
+            history.check(receipt, committed=True)
         else:
-            _verified_cancellation(root, folder, configurations)
-    if state is not None:
-        # A legacy history may start late or have gaps. Compare only known neighbours.
-        for revision, pair in history.items():
-            if revision - 1 in history:
-                require(history[revision - 1]["new"] == pair["old"],
-                        f"Inconsistent transaction history at save revision: {revision}")
-            if revision == state["save_revision"]:
-                require(pair["new"] == hashes["SAVE.md"], "Latest transaction differs from SAVE.md")
+            _verified_cancellation(root, folder, history)
     return hashes
 
 

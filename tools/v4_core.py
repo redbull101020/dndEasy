@@ -21,7 +21,7 @@ from runtime_model import (ADVENTURE_ID, CAMPAIGN_ID, CHARACTER_ID, DIGEST, FORM
 BASE_FILES = ("CAMPAIGN.md", "SAVE.md", "AGENTS.md", "PROJECT_INSTRUCTIONS.md")
 BASE_DIRS = ("characters", "adventures", "transactions", "workshops", "references", "journal", "backups", "tools")
 REVIEWED_OPERATIONAL_SHA256 = {
-    "tools/diagnostics.py": "e2fe1a1237e15f1a7e9f8fd19c9f3f15b8acf92965a67fd33e54d89baf0fa8d1",
+    "tools/diagnostics.py": "cc3ea3df1c6b193a930bf53a2efc88f3540c3ecf7fe07d2584c70bd961e266ef",
     "tools/level_up.py": "9a2e5668d7b0033520ea9df0bec18d3136e3f1280d4779cd3e0a045efa091c6c",
     "tools/workshop_character.py": "3f0ee341fce2855f98c4d0f94f9b5a624a7e14177c3daa9d52ad634c2f15e2cf",
     "tools/workshop_render.py": "616f33ef72b06ed4e112b89b8be66162dc70499335465c681ae4c5cbcbeb945a",
@@ -29,13 +29,13 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/cli_errors.py": "ed3a564d9c7d7135a3b33024f7f0e882a4f80810892566561b75b1b37da2c1d5",
     "tools/runtime_model.py": "dd31d7401e4a8539f3588474e22be904246e9c28c74fc99bbcd1f6f3fc18ab56",
     "tools/protocol.py": "4af6a1ceabc05fe5fc9e07c9dca57bf909da1d282c3b6017182a338706bf7d00",
-    "tools/snapshot.py": "40f384896b27048bc68db4b0feccd3fdd7441f26886c69bdd3998af47aed4b63",
+    "tools/snapshot.py": "71918967dd4029a2f3deaffd65a65ce3beed708df78433241913d92cba7a2f18",
     "tools/transaction_store.py": "b35f74a223e394445e05540fa38e59368cb305bbe54ded2f6ee50209ff04ba36",
-    "tools/transaction_rules.py": "69c8c241a4a363e64a9858eb9c73f9d063d4f5d0037585b1925c54151feffe16",
+    "tools/transaction_rules.py": "0393ef58a92a209ed990481899a16583343629eeec9307f7a363b1e00ba9821a",
     "tools/transaction_checks.py": "cdec2102cd7dfc89caafbd38b89b2488cd83d615832e690a44bc43b8b314680c",
-    "AGENTS.md": "601f03d63942f77ade2407856fd4d336d83f1550327f9b46e110d61c7bdadf35",
-    "PROJECT_INSTRUCTIONS.md": "d55b56bf7ca39b0aa39c4ce26ae85de04a588df08c68441d6f5bcc9d622b5bdc",
-    "workshops/COORDINATOR_GUIDE.md": "9886925e7e3cfdc48d3fa76fc323c732ce97ac024bbc295b79dfe15882865da5",
+    "AGENTS.md": "5e163bdb877b70bcf83c627e9336daaa94c065205848e4599e4986755b60fdf2",
+    "PROJECT_INSTRUCTIONS.md": "326a88cf27d4e4c78219de52d2a3f3376605083da87c76c663d52aa905d8daa8",
+    "workshops/COORDINATOR_GUIDE.md": "da3fbc3c0faf51044e7ef4b224e22d2ff6c34c9c4a33247c0396ef278df1a4d2",
     "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
     "workshops/CHARACTER_GUIDE.md": "1ef999502323d29fc8da53c985baf21bb9ec80f074547a0b2173f7b6b04c3fa8",
     "workshops/NARRATIVE_GUIDE.md": "5dcdd90f3afc275abfda5a55663db87342641a806b92ed16fe73dffe62dcf2f7",
@@ -44,11 +44,11 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
     "workshops/ADVENTURE_TEMPLATE.md": "67aeade5dd6eefa8f165e154c50a19cac1d7a94255741de3a1e7e378eea87e1c",
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
-    "tools/state_commit.py": "80737958aa1438e55f817e1c7aad1a77c936bbf8d7e9aa81cf90b4a34eb3fbdd",
+    "tools/state_commit.py": "91ed8bcb77b92f3b07f0b0951d3c5b2ca3d4c0ac19b1fbb6eea599f532b2a918",
     "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
     "tools/turn_context.py": "30e8253d89b84cf2fdca447c7f4af719a95eefbd5c5a69820cf047533de6c025",
     "tools/validate_runtime.py": "e8779fe628b42a7cb3afaa7f52b316c2c1d2d8d0f6972cf02040a84c425cf71a",
-    "tools/build_release.py": "fdf8052f09268af51a69ab350e107fe8bb764c11ec598c22b01a9135ff72ec25",
+    "tools/build_release.py": "8a83bd9148fba9ff40fb24698350219a76cfbe293337da86cfe1ecbd29305ea7",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -59,6 +60,105 @@ class TransferIntegrityTests(unittest.TestCase):
         with interrupt_before_replace(folder / name):
             commit_intent(self.root, tx)
         return folder, folder / (name + ".tmp-v4")
+
+    def test_old_cancelled_paid_repeat_blocks_new_draw_even_after_transfer(self):
+        tx, repeat = "00000001", "00000002"
+        resolve_check(self.root, tx, "roll-1", "1d20", "normal", 12, actor="pc-01")
+        write_intent(self.fixture, tx)
+        commit_intent(self.root, tx)
+        result = resolve_check(self.root, repeat, "roll-2", "1d20", "normal", 12, tx, "pc-01", "r-1")
+        folder = self.root / "transactions" / repeat
+        # Simulate a V4.2.2 cancellation whose status publication was interrupted.
+        with interrupt_before_replace(folder / "status"):
+            transaction_store.write_abort(self.root, folder, {"reason": "Отмена", "rolls": [result]})
+        self.assertEqual(diagnose(self.root)["action"], "retry-abort")
+        abort(self.root, folder, "Отмена")
+        for root in (self.root, self.round_trip()):
+            self.assertTrue(abort(root, root / "transactions" / repeat, "Отмена")["replayed"])
+            with patch("state_commit.dice_roll", side_effect=AssertionError("extra paid draw")):
+                with self.assertRaisesRegex(ValidationError, "reroll"):
+                    resolve_check(root, "00000003", "roll-3", "1d20", "normal", 12, tx, "pc-01", "r-1")
+            self.assertFalse((root / "transactions/00000003").exists())
+            self.assertEqual(validate(root)["save_revision"], 6)
+
+    def test_legacy_save_spacing_supports_roll_recovery_and_commit_after_transfer(self):
+        original = (self.root / "SAVE.md").read_text("utf-8")
+        legacy = line(original, "Save revision", "6").replace("- Save revision: 6", "- Save revision:6")
+        legacy = legacy.replace("- Campaign configuration revision: 2", "- Campaign configuration revision:\t2")
+        folder = transaction(self.fixture, "00000001", {"SAVE.md": legacy}, "Старый формат")
+        prepare(self.root, folder)
+        apply_or_recover(self.root, folder)
+        restored = self.round_trip()
+        self.assertEqual((restored / "SAVE.md").read_bytes(), legacy.encode())
+        for root in (self.root, restored):
+            tx = "00000002"
+            folder = root / "transactions" / tx
+            result = resolve_check(root, tx, "roll-1", "1d20", "normal", 10, actor="pc-01")
+            self.assertEqual(apply_or_recover(root, folder)["status"], "rolled")
+            self.assertEqual(resolve_check(root, tx, "roll-1", "1d20", "normal", 10, actor="pc-01"), result)
+            write_intent(SimpleNamespace(root=root), tx, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+            self.assertEqual(commit_intent(root, tx)["save_revision"], 7)
+            self.assertTrue(apply_or_recover(root, folder)["replayed"])
+            self.assertEqual((folder / "old/SAVE.md").read_bytes(), legacy.encode())
+
+    def cancelled_check(self, tx="00000001"):
+        folder = self.root / "transactions" / tx
+        resolve_check(self.root, tx, "roll-1", "1d20", "normal", 12, actor="pc-01")
+        abort(self.root, folder, "Отмена")
+        return folder
+
+    def test_cancelled_roll_binds_current_save_on_replay_and_export(self):
+        folder = self.cancelled_check()
+        path = self.root / "SAVE.md"
+        path.write_bytes(line(path.read_text("utf-8"), "Location", "Новая пристань").encode())
+        self.assertEqual(validate(self.root)["save_revision"], 5)
+        self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+        with self.assertRaises(ValidationError):
+            abort(self.root, folder, "Отмена")
+        self.reject("SAVE.md")
+
+    def test_cancelled_roll_binds_save_even_with_matching_snapshot_index(self):
+        self.cancelled_check()
+        snapshot.create_snapshot(self.root, self.destination)
+        save = self.destination / "SAVE.md"
+        text = line(save.read_text("utf-8"), "Location", "Чужая сцена")
+        save.write_bytes(text.encode())
+        index = self.destination / snapshot.INDEX
+        data = json.loads(index.read_bytes())
+        data["sha256"]["SAVE.md"] = sha(text)
+        index.write_bytes(json.dumps(data).encode())
+        restored = self.destination.with_name("restored")
+        with self.assertRaises(ValidationError):
+            snapshot.restore_snapshot(self.template(), self.destination, restored)
+        self.assertFalse(restored.exists())
+
+    def test_cancelled_roll_and_later_commit_must_agree_on_older_save(self):
+        for tx in ("00000001", "00000003"):
+            with self.subTest(tx=tx):
+                self.fixture = Fixture("playing")
+                self.addCleanup(self.fixture.close)
+                self.root = self.fixture.root
+                cancelled = self.cancelled_check(tx)
+                save = self.root / "SAVE.md"
+                save.write_bytes(line(save.read_text("utf-8"), "Location", "Чужая сцена").encode())
+                self.commit("00000002")
+                self.assertEqual(validate(self.root)["save_revision"], 6)
+                self.assertEqual(diagnose(self.root)["action"], "inspect-receipt")
+                with self.assertRaises(ValidationError):
+                    abort(self.root, cancelled, "Отмена")
+                self.reject("history")
+
+    def test_cancelled_roll_accepts_partial_apply_and_unrelated_later_roll(self):
+        cancelled = self.cancelled_check()
+        tx = "00000002"
+        write_intent(self.fixture, tx, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+        with interrupt_before_replace(self.root / "characters/pc-01.md"):
+            commit_intent(self.root, tx)
+        self.assertEqual(diagnose(self.root)["action"], "recover")
+        self.assertTrue(abort(self.root, cancelled, "Отмена")["replayed"])
+        self.assertEqual(apply_or_recover(self.root, cancelled.with_name(tx))["save_revision"], 6)
+        self.cancelled_check("00000003")
+        self.assertTrue(diagnose(self.round_trip())["can_continue"])
 
     def test_empty_cancelled_intent_survives_locally_and_preserves_rolls_on_transfer(self):
         for index in range(1, 4):

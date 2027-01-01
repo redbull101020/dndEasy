@@ -1,4 +1,4 @@
-# GPT D&D Campaign Runtime V4.3 RC 6 — контракт ведущего
+# GPT D&D Campaign Runtime V4.3 RC 7 — контракт ведущего
 
 ## Режим и доверие
 
@@ -82,7 +82,7 @@ Session rollover разрешён при крупной смене сцены и
 
 `prepare` сначала проверяет candidate/mechanic, затем ставит `preparing`, сохраняет old и ставит `prepared`. Ошибочный draft до manifest можно перерендерить с тем же броском; `abort --reason` допустим только до manifest/записи canonical files. `prepared` и частичную запись можно лишь восстановить вперёд через apply/recover без нового броска и изменения new. Save revision растёт на 1, campaign revision — только при изменении campaign, изменённый character revision — на 1; roster хранит SHA-256 новых байтов. При active-кампании setting меняет campaign/save вместе.
 
-Платный reroll разрешён один раз, по явной просьбе controller сразу после открытого PC-roll и до следующего хода. До нового roll `state_commit.py resolve-check --reroll-origin ...` проверяет 10 GP в pre-roll и current sheet; при нехватке не бросает. Новый итог обязателен даже если хуже. Renderer сам строит `origin-reversal`, `reroll-fee=-10`, `reroll-outcome` и audit-поля; ведущий отвечает за смысловую законность нового дохода.
+Платный reroll разрешён один раз, по явной просьбе controller сразу после открытого PC-roll и до следующего хода. До нового roll `state_commit.py resolve-check --reroll-origin ...` проверяет 10 GP в pre-roll и current sheet; при нехватке не бросает. Новый итог обязателен даже если хуже. После выдачи результата не отменяй платный переброс, включая опознание. При сбое восстанови исходную транзакцию с теми же костями. Если переброс отменён в прежней версии, повторный бросок по этому основанию недоступен. Renderer сам строит `origin-reversal`, `reroll-fee=-10`, `reroll-outcome` и audit-поля; ведущий отвечает за смысловую законность нового дохода.
 
 ## Предметы, награды и скрытые эффекты
 

@@ -32,11 +32,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 from dice import parse_expression, roll as dice_roll
-from transaction_checks import validate_rolls
+from transaction_checks import REROLL_TYPES, validate_rolls
 from transaction_rules import (
     _check_roll_baseline, _receipt, _reroll_context, _roll_bytes, _roll_gp, _roll_params,
     assert_recorded_rolls, check_curse_projection, check_mechanic, check_receipt_save, gp, recorded_rolls,
-    roll_audit, save_item_effects, save_sections, save_truths, sheet_events, sheet_sections,
+    roll_audit, save_field, save_item_effects, save_number, save_sections, save_truths, sheet_events, sheet_sections,
     transition, value,
 )
 from transaction_store import (
@@ -65,7 +65,7 @@ def begin(root: Path, identifier: str, *, validate_state: bool = True) -> dict[s
     if folder.exists() and not folder.is_dir():
         raise ValidationError("Transaction path is not a directory")
     if not folder.exists():
-        status = state["campaign_status"] if state else value(read_existing(root, "SAVE.md"), "Campaign status")
+        status = state["campaign_status"] if state else save_field(read_existing(root, "SAVE.md"), "Campaign status")
         if status == "ended":
             raise ValidationError("Campaign has ended; no new transactions allowed")
         folder.mkdir()
@@ -191,12 +191,15 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
                 return previous
     if status not in {None, "rolled"}:
         raise ValidationError("Dice roll cannot be added to this package status")
-    _require_single_writer(root, folder)
+    if reroll_origin is None:
+        _require_single_writer(root, folder)
+    else:
+        _check_reroll_history(root, folder, reroll_origin)
     current_save = read_existing(root, "SAVE.md")
     assert current_save is not None
-    _require_roll_allowed(value(current_save, "Campaign status"))
-    fast = value(current_save, "Workflow stage") in {"playable", "playing"}
+    fast = save_field(current_save, "Workflow stage") in {"playable", "playing"}
     baseline = validate(root, turn=fast, check_transactions=False)
+    _require_roll_allowed(baseline["campaign_status"])
     if record is None:
         record = {"baseline": {name: digest(read_existing(root, name)) for name in ("CAMPAIGN.md", "SAVE.md")},
                   "configuration_revision": baseline["configuration_revision"],
@@ -242,6 +245,17 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
     return record["rolls"][-1]
 
 
+def _check_reroll_history(root: Path, current: Path, origin: str) -> None:
+    """Check competing writers and legacy paid cancellations in the same pass."""
+    for folder, status in iter_transaction_statuses(root):
+        if folder != current and status not in {"committed", "aborted"}:
+            raise ValidationError(f"Another unfinished transaction: {folder.name}")
+        if status == "aborted":
+            _, record = _cancellation_receipt(root, folder)
+            if record and any(check["origin_transaction"] == origin for check in record["checks"]):
+                raise ValidationError("A paid reroll was already issued for this origin")
+
+
 def _draft_blocking_recovery(root: Path, folder: Path) -> bool:
     """A second, unstarted intent may block an already partial multi-file apply."""
     names = {p.name for p in folder.iterdir()}
@@ -260,7 +274,7 @@ def _draft_blocking_recovery(root: Path, folder: Path) -> bool:
 def _old_copy_digest(root: Path, target: str, revision: int) -> str | None:
     """The first later write kept the bytes that were current at cancellation."""
     current = read_existing(root, "SAVE.md")
-    latest = int(value(current, "Save revision"))
+    latest = save_number(current, "Save revision")
     require(revision <= latest, "Future cancelled transaction")
     expected = digest(current if target == "SAVE.md" else read_existing(root, target))
     if revision < latest:
@@ -278,58 +292,83 @@ def _old_copy_digest(root: Path, target: str, revision: int) -> str | None:
     return expected
 
 
-class ConfigurationHistory:
-    """One settings digest per known revision, for the duration of a single audit."""
+class ReceiptHistory:
+    """Index independent evidence by document and revision during one audit."""
 
     def __init__(self, root: Path):
         current = read_bounded(canonical_path(root, "CAMPAIGN.md"))
         _, self.latest = parse_campaign(current.decode("utf-8"))
         self.hashes = {self.latest: digest(current)}
+        save = read_bounded(canonical_path(root, "SAVE.md"))
+        self.latest_save = save_number(save, "Save revision")
+        self.saves = {self.latest_save: digest(save)}
+        self.committed: set[int] = set()
 
     def _record(self, revision: int, expected: str) -> None:
         require(revision <= self.latest and self.hashes.setdefault(revision, expected) == expected,
                 "Campaign baseline differs from configuration history")
 
+    def _record_save(self, revision: int, expected: str) -> None:
+        require(revision <= self.latest_save, "Future SAVE.md revision")
+        if self.saves.setdefault(revision, expected) != expected:
+            if revision == self.latest_save:
+                raise ValidationError("Latest transaction differs from SAVE.md")
+            raise ValidationError(f"Inconsistent transaction history at save revision: {revision}")
+
     def check(self, manifest: dict, *, committed: bool) -> None:
         revision = manifest["proposal"]["expected_configuration_revision"]
+        save_revision = manifest["proposal"]["expected_save_revision"]
         self._record(revision, manifest["baseline"]["CAMPAIGN.md"])
-        # An abandoned candidate did not change the configuration. Never use
-        # its proposed bytes as the reference for the following revision.
-        if committed and "CAMPAIGN.md" in manifest["files"]:
-            self._record(revision + 1, manifest["files"]["CAMPAIGN.md"]["new"])
+        self._record_save(save_revision, manifest["baseline"]["SAVE.md"])
+        # Prepared or abandoned candidates only attest to their baseline.
+        if committed:
+            require(save_revision + 1 not in self.committed,
+                    f"Duplicate committed save revision: {save_revision + 1}")
+            self.committed.add(save_revision + 1)
+            self._record_save(save_revision + 1, manifest["files"]["SAVE.md"]["new"])
+            if "CAMPAIGN.md" in manifest["files"]:
+                self._record(revision + 1, manifest["files"]["CAMPAIGN.md"]["new"])
 
     def check_cancelled_roll(self, record: dict) -> None:
-        # Cancelling discards the outcome, not the independently sealed baseline.
         self._record(record["configuration_revision"], record["baseline"]["CAMPAIGN.md"])
+        self._record_save(record["save_revision"], record["baseline"]["SAVE.md"])
 
     @classmethod
-    def for_replay(cls, root: Path, selected: Path, revision: int) -> ConfigurationHistory:
+    def for_replay(cls, root: Path, selected: Path, revision: int, save_revision: int) -> ReceiptHistory:
         """Single receipt lookup. Full audits already visit every receipt once."""
         history = cls(root)
-        if revision < history.latest:
-            # Legacy histories can have gaps. Only compare the same revision,
-            # including the old and new sides of a settings change.
-            for folder, status in iter_transaction_statuses(root):
-                if folder == selected:
-                    continue
-                if status == "aborted":
-                    # Pass the same accumulator so a cancelled receipt never
-                    # starts another replay scan. Only its baseline is evidence.
-                    _verified_cancellation(root, folder, history)
-                    continue
-                if status not in {"committed", "prepared"}:
-                    continue
-                other = prepared_manifest(root, folder)
-                before = other["proposal"]["expected_configuration_revision"]
-                if before == revision:
-                    history.check(other, committed=False)
-                if "CAMPAIGN.md" in other["files"] and revision in (before, before + 1):
-                    version = "old" if revision == before else "new"
-                    copy = read_bounded(tx_path(root, folder, f"{version}/CAMPAIGN.md"))
-                    _, copy_revision = parse_campaign(copy.decode("utf-8"))
-                    require(digest(copy) == other["files"]["CAMPAIGN.md"][version] and copy_revision == revision,
-                            "Campaign baseline differs from historical settings copy")
-                    history._record(revision, digest(copy))
+        if revision == history.latest and save_revision == history.latest_save:
+            return history
+        for folder, status in iter_transaction_statuses(root):
+            if folder == selected:
+                continue
+            if status == "aborted":
+                # Pass the same accumulator so cancellation never starts another scan.
+                _verified_cancellation(root, folder, history)
+                continue
+            if status not in {"committed", "prepared"}:
+                continue
+            other = prepared_manifest(root, folder)
+            before = other["proposal"]["expected_configuration_revision"]
+            if before == revision:
+                history._record(before, other["baseline"]["CAMPAIGN.md"])
+            if "CAMPAIGN.md" in other["files"] and revision in (before, before + 1):
+                version = "old" if revision == before else "new"
+                copy = read_bounded(tx_path(root, folder, f"{version}/CAMPAIGN.md"))
+                _, copy_revision = parse_campaign(copy.decode("utf-8"))
+                require(digest(copy) == other["files"]["CAMPAIGN.md"][version] and copy_revision == revision,
+                        "Campaign baseline differs from historical settings copy")
+                history._record(revision, digest(copy))
+            # A gap in legacy history is allowed. A known neighbour, including
+            # the old copy of a partial apply, must agree byte for byte.
+            prior = other["proposal"]["expected_save_revision"]
+            if prior == save_revision or (status == "committed" and prior + 1 == save_revision):
+                version = "old" if prior == save_revision else "new"
+                copy = read_bounded(tx_path(root, folder, f"{version}/SAVE.md"))
+                require(digest(copy) == other["files"]["SAVE.md"][version] and
+                        save_number(copy, "Save revision") == save_revision,
+                        "SAVE.md baseline differs from historical copy")
+                history._record_save(save_revision, digest(copy))
         return history
 
 
@@ -365,7 +404,7 @@ def _check_cancelled_render(root: Path, folder: Path, temporary: str | None) -> 
 
 
 def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
-                           configurations: ConfigurationHistory | None = None) -> None:
+                           history: ReceiptHistory | None = None) -> None:
     """Only a verified unpublished draft can stay behind after cancellation.
 
     Never unlink evidence, publish a candidate, or waive a pending dice write.
@@ -399,10 +438,11 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
             _verify_package_contents(root, folder, manifest)
             if status == "aborted":
                 revision = manifest["proposal"]["expected_configuration_revision"]
-                history = configurations or ConfigurationHistory.for_replay(root, folder, revision)
+                history = history or ReceiptHistory.for_replay(
+                    root, folder, revision, manifest["proposal"]["expected_save_revision"])
                 history.check(manifest, committed=False)
             else:
-                current = ConfigurationHistory(root)
+                current = ReceiptHistory(root)
                 require(manifest["proposal"]["expected_configuration_revision"] == current.latest,
                         "Campaign baseline revision changed during preparation")
                 current.check(manifest, committed=False)
@@ -430,8 +470,7 @@ def _check_cancelled_draft(root: Path, folder: Path, status: str | None,
     _check_cancelled_render(root, folder, name)
 
 
-def _verified_cancellation(root: Path, folder: Path, configurations: ConfigurationHistory | None = None) -> dict:
-    """Verify the original cancellation, including any unpublished draft."""
+def _cancellation_receipt(root: Path, folder: Path) -> tuple[dict, dict | None]:
     if any(tx_path(root, folder, name).exists() for name in
            ("manifest.json", "abort.json.tmp-v4", "status.tmp-v4")):
         raise ValidationError("Conflicting cancellation records")
@@ -442,11 +481,18 @@ def _verified_cancellation(root: Path, folder: Path, configurations: Configurati
     if (not isinstance(reason, str) or not reason.strip() or len(reason) > 1000 or
             original != {"reason": reason, "rolls": record["rolls"] if record else []}):
         raise ValidationError("Inconsistent cancellation record")
+    return original, record
+
+
+def _verified_cancellation(root: Path, folder: Path, history: ReceiptHistory | None = None) -> dict:
+    """Verify the original cancellation, including any unpublished draft."""
+    original, record = _cancellation_receipt(root, folder)
     if record is not None:
-        if configurations is None:
-            configurations = ConfigurationHistory.for_replay(root, folder, record["configuration_revision"])
-        configurations.check_cancelled_roll(record)
-    _check_cancelled_draft(root, folder, "aborted", configurations)
+        if history is None:
+            history = ReceiptHistory.for_replay(root, folder, record["configuration_revision"],
+                                                record["save_revision"])
+        history.check_cancelled_roll(record)
+    _check_cancelled_draft(root, folder, "aborted", history)
     return original
 
 
@@ -474,6 +520,11 @@ def _cancellation_plan(root: Path, folder: Path, current: str | None, reason: st
         validate(root, check_transactions=False)
     record = recorded_rolls(root, folder)
     if record is not None:
+        # A legacy writer may have already started publishing a cancellation.
+        # In that case write_abort still requires its exact original bytes.
+        if any(check["type"] in REROLL_TYPES for check in record["checks"]):
+            require(any(tx_path(root, folder, name).exists() for name in ("abort.json", "abort.json.tmp-v4")),
+                    "A paid reroll must finish with the recorded dice; retry the original transaction")
         if record["baseline"] != {name: digest(read_existing(root, name)) for name in ("CAMPAIGN.md", "SAVE.md")}:
             raise ValidationError("Game files changed since recorded roll")
     proposal_path = tx_path(root, folder, "proposal.json")
@@ -488,9 +539,12 @@ def _cancellation_plan(root: Path, folder: Path, current: str | None, reason: st
 
 def check_adventure_transition(old: bytes, new: bytes, mechanic: dict, targets: list[str]) -> None:
     """Lifecycle invariants also apply when a legacy proposal omits the mechanic."""
-    before = save_sections(old)["Adventure Ledger"]
-    after = save_sections(new)["Adventure Ledger"]
-    active, following = value(old, "Active adventure"), value(new, "Active adventure")
+    previous, current = save_sections(old), save_sections(new)
+    before, after = previous["Adventure Ledger"], current["Adventure Ledger"]
+    old_meta, new_meta = previous["Metadata"], current["Metadata"]
+    active = field(old_meta, "Active adventure", "SAVE.md")
+    following = field(new_meta, "Active adventure", "SAVE.md")
+    active_hash = field(old_meta, "Active adventure sha256", "SAVE.md")
     closing = mechanic.get("type") == "adventure-close"
     if active != "none" and f"adventures/{active}.md" in targets:
         raise ValidationError("The approved active adventure is immutable")
@@ -498,18 +552,19 @@ def check_adventure_transition(old: bytes, new: bytes, mechanic: dict, targets: 
         if after != before:
             raise ValidationError("Adventure ledger can only change during adventure-close")
         if active != "none" and (active != following or
-                                 value(old, "Active adventure sha256") != value(new, "Active adventure sha256")):
+                                 active_hash != field(new_meta, "Active adventure sha256", "SAVE.md")):
             raise ValidationError("Active adventure change requires adventure-close")
         if active == "none" and following != "none" and (
-                following != value(old, "Adventure candidate") or
-                value(new, "Active adventure sha256") != value(old, "Adventure candidate sha256")):
+                following != field(old_meta, "Adventure candidate", "SAVE.md") or
+                field(new_meta, "Active adventure sha256", "SAVE.md") !=
+                field(old_meta, "Adventure candidate sha256", "SAVE.md")):
             raise ValidationError("Activation requires the approved adventure candidate")
         return
     if (active == "none" or following != "none" or mechanic.get("adventure_id") != active or
-            value(new, "Adventure candidate") != "none"):
+            field(new_meta, "Adventure candidate", "SAVE.md") != "none"):
         raise ValidationError("Only the active adventure can be closed")
     entry = (f"- Adventure: {active} | result: {mechanic.get('result')} | reward: granted | "
-             f"save-revision: {value(new, 'Save revision')} | sha256: {value(old, 'Active adventure sha256')}")
+             f"save-revision: {field(new_meta, 'Save revision', 'SAVE.md')} | sha256: {active_hash}")
     if after != (entry if before == "none" else before + "\n" + entry):
         raise ValidationError("Adventure closure must append exactly one matching ledger entry")
 
@@ -528,7 +583,7 @@ def request_digest(root: Path, folder: Path, targets: list[str]) -> str | None:
     if (rendered.get("transaction") != folder.name or
             set(rendered) - {"campaign_id"} != {"transaction", "intent_sha256", "rendered_at", "files"} or
             ("campaign_id" in rendered and ("CAMPAIGN.md" not in targets or
-             rendered["campaign_id"] != value(read_bounded(tx_path(root, folder, "new/SAVE.md")), "Campaign ID"))) or
+             rendered["campaign_id"] != save_field(read_bounded(tx_path(root, folder, "new/SAVE.md")), "Campaign ID"))) or
             not isinstance(rendered["rendered_at"], str) or rendered["intent_sha256"] != actual):
         raise ValidationError("Transaction intent changed after render")
     names = ["proposal.json"] + [f"new/{target}" for target in targets]
@@ -539,11 +594,12 @@ def request_digest(root: Path, folder: Path, targets: list[str]) -> str | None:
 
 
 def ordinary_turn(old: bytes, new: bytes, targets: list[str], mechanic: dict) -> bool:
-    if (value(old, "Workflow stage") not in {"playable", "playing"} or
+    before, after = save_sections(old), save_sections(new)
+    if (field(before["Metadata"], "Workflow stage", "SAVE.md") not in {"playable", "playing"} or
             mechanic.get("type") not in {None, "paid-reroll"} or
             any(t != "SAVE.md" and not t.startswith("characters/") for t in targets)):
         return False
-    before, after = save_sections(old), save_sections(new)
+
     def structural(section: str) -> list[str]:
         return [line for line in section.splitlines()
                 if not line.startswith(("- Save revision:", "- Updated at:", "- Last transition:", "- Campaign time:"))]
@@ -612,7 +668,7 @@ def _preparation_plan(root: Path, folder: Path) -> tuple[str | None, dict]:
         raise ValidationError("Item Truth Registry change requires an explicit mechanic")
     if before_item_effects != after_item_effects and mechanic_type not in {"item-effect", "item-curse-removal"}:
         raise ValidationError("Item Effect Ledger change requires an explicit mechanic")
-    advancing = value(candidate_save, "Last transition").split(";", 1)[0] == "kind=character-level-up"
+    advancing = save_field(candidate_save, "Last transition").split(";", 1)[0] == "kind=character-level-up"
     for target, new_data in overlays.items():
         if not target.startswith("characters/"):
             continue
@@ -755,7 +811,6 @@ def _verify_package_contents(root: Path, folder: Path, manifest: dict) -> None:
 def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
     _verify_committed_package(root, folder, manifest)
     revision = manifest["proposal"]["expected_configuration_revision"]
-    ConfigurationHistory.for_replay(root, folder, revision).check(manifest, committed=True)
     current = validate(root)
     receipt = manifest["candidate"]
     if (receipt["campaign_id"] != current["campaign_id"] or
@@ -764,6 +819,8 @@ def _replay_receipt(root: Path, folder: Path, manifest: dict) -> dict:
             (receipt["save_revision"] == current["save_revision"] and
              manifest["files"]["SAVE.md"]["new"] != digest(read_existing(root, "SAVE.md")))):
         raise ValidationError("Invalid transaction receipt")
+    history = ReceiptHistory.for_replay(root, folder, revision, receipt["save_revision"])
+    history.check(manifest, committed=True)
     return {**receipt, "transaction": folder.name, "replayed": True,
             "current_save_revision": current["save_revision"]}
 
@@ -857,7 +914,7 @@ def resolve_check(root: Path, identifier: str, roll_id: str, expression: str, mo
         raise ValidationError("Transaction ID must contain exactly eight digits")
     folder = transaction_folder(root, identifier, missing=True)
     if not folder.exists():
-        _require_roll_allowed(value(read_existing(root, "SAVE.md"), "Campaign status"))
+        _require_roll_allowed(save_field(read_existing(root, "SAVE.md"), "Campaign status"))
     # Check history once under the same lock, including on a replay. The
     # low-level roll command still permits reading an existing receipt.
     # _persist_roll creates the folder and reserves its receipt before drawing.
