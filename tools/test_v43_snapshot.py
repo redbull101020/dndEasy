@@ -16,7 +16,7 @@ from state_render import render
 from test_state_render import write_intent
 from test_v43_recovery import interrupt_before_replace
 from test_v432_workshops import adventure, hero, initial, intent, lore, settings, story
-from test_validate_runtime import Fixture, ROOT, line, sha, transaction
+from test_validate_runtime import Fixture, ROOT, change_character_and_save, line, sha, transaction
 import transaction_store
 from v4_core import validate
 from workshop_render import preview, submit
@@ -80,6 +80,122 @@ class TransferIntegrityTests(unittest.TestCase):
                     resolve_check(root, "00000003", "roll-3", "1d20", "normal", 12, tx, "pc-01", "r-1")
             self.assertFalse((root / "transactions/00000003").exists())
             self.assertEqual(validate(root)["save_revision"], 6)
+
+    def legacy_sheet(self, *, separator=" ", status="ready", features=None):
+        sheet = self.root / "characters/pc-01.md"
+        raw = sheet.read_text("utf-8")
+        changed = raw.replace("- Character revision: 1", "- Character revision:" + separator + "1")
+        changed = changed.replace("- Character status: ready", "- Character status:" + separator + status)
+        if status == "dead":
+            changed = line(changed, "HP (current / max)", "0 / 12")
+        if features:
+            changed = changed.replace("## Features\n", "## Features\n\n" + features + "\n")
+        sheet.write_bytes(changed.encode())
+        save = self.root / "SAVE.md"
+        save.write_bytes(save.read_bytes().replace(sha(raw).encode(), sha(changed).encode()))
+        self.assertEqual(validate(self.root)["save_revision"], 5)
+        return changed
+
+    def test_legacy_character_revision_must_advance_exactly_once(self):
+        old = self.legacy_sheet(separator="")
+        canonical = old.replace("- Character revision:1", "- Character revision: 1")
+        for revision in (1, 3, 2):
+            tx = f"{revision:08d}"
+            changed = line(line(canonical, "Character revision", str(revision)), "HP (current / max)", "11 / 12")
+            pair = change_character_and_save(self.fixture, "pc-01", changed)
+            folder = transaction(self.fixture, tx, pair, "Изменение здоровья")
+            if revision != 2:
+                with self.assertRaisesRegex(ValidationError, "Character revision"):
+                    prepare(self.root, folder)
+                abort(self.root, folder, "Неверная ревизия")
+            else:
+                prepare(self.root, folder)
+                self.assertEqual(apply_or_recover(self.root, folder)["save_revision"], 6)
+
+    def test_paid_recovery_after_transfer_uses_only_character_metadata_and_currency(self):
+        prose = "- GP: 123\n- Character revision: 99\n- Character status: dead"
+        old = self.legacy_sheet(separator="\t", features=prose)
+        root = self.round_trip()
+        game = SimpleNamespace(root=root)
+        first, repeat = "00000001", "00000002"
+        sheet = root / "characters/pc-01.md"
+        resolve_check(root, first, "roll-1", "1d20", "normal", 12, actor="pc-01")
+        write_intent(game, first)
+        commit_intent(root, first)
+        folder = root / "transactions" / repeat
+        args = (root, repeat, "roll-2", "1d20", "normal", 12, first, "pc-01", "r-1")
+        with interrupt_before_replace(folder / "rolls.json"):
+            resolve_check(*args)
+        self.assertEqual(diagnose(root)["action"], "recover-roll")
+        self.assertEqual(apply_or_recover(root, folder)["status"], "rolled")
+        result = resolve_check(*args)
+        write_intent(game, repeat, mechanic={"type": "paid-reroll", "origin_transaction": first,
+                     "actor": "pc-01", "resolution": "r-1", "new_outcome_gp_effect": 0,
+                     "new_outcome_gp_reason": "Без дохода"})
+        with interrupt_before_replace(sheet):
+            commit_intent(root, repeat)
+        self.assertEqual(apply_or_recover(root, folder)["save_revision"], 7)
+        self.assertTrue(commit_intent(root, repeat)["replayed"])
+        self.assertEqual(resolve_check(*args), result)
+        self.assertEqual((folder / "old/characters/pc-01.md").read_bytes(), old.encode())
+        updated = sheet.read_text("utf-8")
+        self.assertIn(prose, updated)
+        self.assertIn("- Character revision: 2\n", updated)
+        self.assertIn("- GP: 10\n", updated)
+        self.assertEqual(updated.count("kind=reroll-fee; gp=-10"), 1)
+
+    def test_shadowed_dead_character_cannot_draw_after_transfer(self):
+        self.legacy_sheet(separator="", status="dead", features="- Character status: ready")
+        root = self.round_trip()
+        with patch("state_commit.dice_roll", side_effect=AssertionError("dead character rolled")):
+            with self.assertRaisesRegex(ValidationError, "ready"):
+                resolve_check(root, "00000001", "roll-1", "1d20", "normal", 12, actor="pc-01")
+        self.assertFalse((root / "transactions/00000001").exists())
+
+    def test_ready_character_with_extra_spaces_can_recover_the_same_roll(self):
+        self.legacy_sheet(separator="  ", status="ready ")
+        tx = "00000001"
+        folder = self.root / "transactions" / tx
+        args = (self.root, tx, "roll-1", "1d20", "normal", 10)
+        with interrupt_before_replace(folder / "roll-01.json"):
+            resolve_check(*args, actor="pc-01")
+        with patch("state_commit.dice_roll", side_effect=AssertionError("second draw")):
+            self.assertEqual(apply_or_recover(self.root, folder)["status"], "rolled")
+            first = resolve_check(*args, actor="pc-01")
+            self.assertEqual(first, resolve_check(*args, actor="pc-01"))
+        self.commit(tx)
+
+    def status_change(self, root, op, status):
+        tx = "00000001"
+        begin(root, tx)
+        write_intent(SimpleNamespace(root=root), tx, mutations=[{"op": op}])
+        self.assertEqual(commit_intent(root, tx)["campaign_status"], status)
+        self.assertTrue(commit_intent(root, tx)["replayed"])
+        self.assertEqual(validate(root)["save_revision"], 6)
+
+    def test_pause_after_transfer_accepts_unspaced_save_revision(self):
+        save = self.root / "SAVE.md"
+        save.write_bytes(save.read_bytes().replace(b"- Save revision: 5", b"- Save revision:5"))
+        self.status_change(self.round_trip(), "campaign-pause", "paused")
+
+    def test_resume_after_transfer_accepts_tab_before_status(self):
+        save = self.root / "SAVE.md"
+        save.write_bytes(save.read_bytes().replace(b"- Campaign status: active", b"- Campaign status:\tpaused"))
+        self.status_change(self.round_trip(), "campaign-resume", "active")
+
+    def test_pause_does_not_mask_same_named_lines_outside_metadata(self):
+        save = self.root / "SAVE.md"
+        old = save.read_text("utf-8").replace("## Active World State\n", "## Active World State\n\n- Updated at: было\n")
+        save.write_bytes(old.encode())
+        self.assertEqual(validate(self.root)["campaign_status"], "active")
+        changed = line(line(line(old, "Save revision", "6"), "Campaign status", "paused"),
+                       "Last transition", "kind=campaign-pause").replace("Updated at: было", "Updated at: стало")
+        tx = transaction(self.fixture, "00000002", {"SAVE.md": changed}, "Пауза")
+        with self.assertRaisesRegex(ValidationError, "cannot modify gameplay"):
+            prepare(self.root, tx)
+        abort(self.root, tx, "Лишнее изменение")
+        self.status_change(self.root, "campaign-pause", "paused")
+        self.assertIn("- Updated at: было\n", save.read_text("utf-8"))
 
     def test_legacy_save_spacing_supports_roll_recovery_and_commit_after_transfer(self):
         original = (self.root / "SAVE.md").read_text("utf-8")

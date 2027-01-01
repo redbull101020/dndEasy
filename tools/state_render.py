@@ -130,10 +130,17 @@ def set_field(document: str, key: str, value: object, relative: str) -> str:
     if "\n" in rendered or "\r" in rendered or len(rendered) > 8192:
         raise ValidationError(f"Invalid field value: {relative}/{key}")
     pattern = rf"(?m)^- {re.escape(key)}:[ \t]*(.*)$"
-    updated, count = re.subn(pattern, lambda _: f"- {key}: {rendered}", document)
+    start, end = 0, len(document)
+    if relative.startswith("characters/") and key in {"GP", "Character revision", "Character status", "Updated at"}:
+        section = "Currency" if key == "GP" else "Metadata"
+        start, end = section_ranges(document, CHARACTER_SECTIONS, relative)[section]
+    elif relative == "SAVE.md" and key in {"Campaign status", "Save revision", "Updated at", "Last transition",
+                                          "Workflow stage", "Campaign configuration revision"}:
+        start, end = section_ranges(document, SAVE_SECTIONS, relative)["Metadata"]
+    updated, count = re.subn(pattern, lambda _: f"- {key}: {rendered}", document[start:end])
     if count != 1:
         raise ValidationError(f"Field {key} occurs {count} times: {relative}")
-    return updated
+    return document[:start] + updated + document[end:]
 
 
 def replace_section(document: str, heading: str, content: str, headings: tuple[str, ...], relative: str) -> str:

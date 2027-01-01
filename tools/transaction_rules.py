@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from protocol import RECEIPT, validate_node
-from runtime_model import canonical_number
+from runtime_model import canonical_number, section_bodies
 from transaction_checks import (REROLL_TYPES, check_inventory_step, effect_available, expected_effect_event,
                                 expected_roll_expression, inventory_triggers, operation_event, roll_audit,
                                 validate_inventory_operation)
@@ -22,23 +22,29 @@ from v4_core import (ADVENTURE_SECTIONS, CHARACTER_SECTIONS, SAVE_SECTIONS, Vali
                      parse_items, parse_reward_item_truths, reward_grants, reward_markers)
 
 
-def value(data: bytes, key: str) -> str:
-    found = re.findall(rb"(?m)^- " + re.escape(key.encode("ascii")) + rb": (.+)$", data)
-    if len(found) != 1:
-        raise ValidationError(f"Missing or duplicate {key} in transaction data")
-    return found[0].decode("utf-8")
+def _gold(sections: dict[str, str]) -> int:
+    return canonical_number(field(sections["Currency"], "GP", "character sheet"), "GP", "character sheet",
+                            maximum=1_000_000_000)
 
 
 def gp(data: bytes) -> int:
-    raw = value(data, "GP")
-    if re.fullmatch(r"0|[1-9][0-9]*", raw) is None:
-        raise ValidationError("Invalid GP in character sheet")
-    return int(raw)
+    return _gold(section_bodies(data.decode("utf-8"), CHARACTER_SECTIONS, "character sheet"))
 
 
-def _roll_gp(sheet: bytes | None) -> int | None:
+def _roll_gp(sheet: bytes | None, *, require_ready: bool = False) -> int | None:
+    if sheet is None:
+        return None
+    sections = section_bodies(sheet.decode("utf-8"), CHARACTER_SECTIONS, "character sheet")
+    status = field(sections["Metadata"], "Character status", "character sheet")
+    if require_ready and status != "ready":
+        raise ValidationError("Only a ready character may make an active check")
     # A character being created may not have a currency section populated yet.
-    return None if sheet is None or value(sheet, "Character status") == "creating" else gp(sheet)
+    return None if status == "creating" else _gold(sections)
+
+
+def sheet_revision(data: bytes, relative: str) -> int:
+    metadata = sheet_sections(data, relative)["Metadata"]
+    return canonical_number(field(metadata, "Character revision", relative), "Character revision", relative)
 
 
 def transition(data: bytes) -> dict[str, str]:

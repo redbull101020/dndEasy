@@ -8,7 +8,7 @@ from runtime_model import (STAGES, ValidationError, WriterBusy, canonical_number
                            pause_action, require)
 from state_commit import (ReceiptHistory, _application_plan, _cancellation_plan, _check_roll_recovery,
                           _manifest_bytes, _preparation_plan, _verified_cancellation, _verify_committed_package)
-from transaction_checks import TX_ID, validate_rolls
+from transaction_checks import REROLL_TYPES, TX_ID, validate_rolls
 from transaction_rules import roll_publication_plan, save_sections
 from transaction_store import (ABORT_LIMIT, JSON_LIMIT, MANIFEST_LIMIT, STATUS_LIMIT, digest,
                                load_json, pending_write, prepared_manifest, read_bounded,
@@ -78,10 +78,11 @@ def _check_preparing(root: Path, folder: Path) -> None:
     pending_write(manifest, data)
 
 
-def _draft(root: Path, folder: Path, state: dict, rolled: bool) -> dict:
+def _draft(root: Path, folder: Path, state: dict, record: dict | None) -> dict:
     from state_render import check_output, compact_json, load_intent, render_history
     from workshop_render import preview, workshop
 
+    rolled = record is not None
     intent_path = tx_path(root, folder, "intent.json")
     temp = tx_path(root, folder, "intent.json.tmp-v4")
     if temp.exists():
@@ -94,6 +95,14 @@ def _draft(root: Path, folder: Path, state: dict, rolled: bool) -> dict:
     if intent_path.exists():
         intent, raw = load_intent(root, folder)
         prior, plan = render_history(root, folder, digest(raw))
+        # Older writers could add paid dice to a different, interrupted request.
+        # Neither replacing its pinned intent nor cancelling the dice is valid.
+        if plan and record and record["checks"][0]["type"] in REROLL_TYPES:
+            check = record["checks"][0]
+            mechanic = intent.get("mechanic", {})
+            if any(mechanic.get(key) != check[key] for key in ("type", "actor", "resolution", "origin_transaction")):
+                return _advice("inspect-receipt", "Платный переброс и прерванная заявка относятся к разным "
+                               "действиям. Сохраните пакет для проверки. Не повторяйте бросок.", "CONFLICT")
         if any(intent["expected_" + key] != state[key] for key in ("save_revision", "configuration_revision")):
             return _advice("inspect", "Ревизия устарела. Проверьте черновик и возможность отмены.", "STALE_REVISION")
         pause_action(intent, state["campaign_status"], state["workflow_stage"], rolled)
@@ -135,7 +144,7 @@ def _pending(root: Path, folder: Path, status: str | None, state: dict | None) -
             return _advice("recover-roll", "Вызовите recover с тем же номером для публикации сохранённых костей. "
                            "Получите их через roll с прежними параметрами. Новый бросок запрещён.")
         require(record or not writing, "Missing roll data")
-        return _draft(root, folder, state, bool(record))
+        return _draft(root, folder, state, record)
     return _advice("recover", "Завершите запись через recover с тем же номером. Не меняйте пакет и не отменяйте его.")
 
 

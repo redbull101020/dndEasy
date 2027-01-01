@@ -14,6 +14,10 @@ class WriterBusy(ValidationError):
     """No operation started because another local writer still owns the lock."""
 
 
+SAVE_SECTIONS = (
+    "Metadata", "Player Characters", "Current Scenes", "Adventure Ledger", "Active Combat",
+    "Active Quests", "Active World State", "DM Private State",
+)
 STAGES = (
     "new", "await-lore", "await-characters", "await-story",
     "await-final-settings", "playable", "playing", "between-adventures", "complete",
@@ -129,15 +133,24 @@ def pause_action(intent: dict, status: str, stage: str, has_rolls: bool) -> str 
 
 def check_pause_transition(old: bytes, new: bytes, proposal: dict) -> None:
     """A legacy candidate or a recovery must obey the same one-action rule."""
-    before, after = old.decode("utf-8"), new.decode("utf-8")
-    pair = tuple(field(doc, "Campaign status", "SAVE.md") for doc in (before, after))
+    def split_save(data: bytes) -> tuple[str, str, str]:
+        text = data.decode("utf-8")
+        start, end = section_ranges(text, SAVE_SECTIONS, "SAVE.md")["Metadata"]
+        return text[:start], text[start:end], text[end:]
+
+    old_head, previous, old_body = split_save(old)
+    new_head, current, new_body = split_save(new)
+    pair = tuple(field(meta, "Campaign status", "SAVE.md") for meta in (previous, current))
     require(pair[0] != "ended", "Campaign has ended")
     if "paused" not in pair:
         return
     action = next((key for key, statuses in STATUS_ACTIONS.items() if pair == statuses), None)
     require(action is not None and proposal["targets"] == ["SAVE.md"] and not proposal["rolls"]
             and "mechanic" not in proposal, "Campaign is paused or pause/resume was combined with gameplay")
-    require(field(after, "Last transition", "SAVE.md") == f"kind={action}", "Explicit pause/resume required")
-    allowed = r"(?m)^- (Campaign status|Save revision|Updated at|Last transition): .*$"
-    require(re.sub(allowed, r"- \1:", before) == re.sub(allowed, r"- \1:", after),
+    require(field(current, "Last transition", "SAVE.md") == f"kind={action}", "Explicit pause/resume required")
+    # The renderer normalizes separators on updated fields. Keep the rest of
+    # the document byte-exact, including similarly named lines in scene text.
+    allowed = r"(?m)^- (Campaign status|Save revision|Updated at|Last transition):.*$"
+    require(old_head == new_head and old_body == new_body and
+            re.sub(allowed, r"- \1:", previous) == re.sub(allowed, r"- \1:", current),
             "Pause/resume cannot modify gameplay")

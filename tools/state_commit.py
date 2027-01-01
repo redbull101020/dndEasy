@@ -37,7 +37,7 @@ from transaction_rules import (
     _check_roll_baseline, _receipt, _reroll_context, _roll_bytes, _roll_gp, _roll_params,
     assert_recorded_rolls, check_curse_projection, check_mechanic, check_receipt_save, gp, recorded_rolls,
     roll_audit, save_field, save_item_effects, save_number, save_sections, save_truths, sheet_events, sheet_sections,
-    transition, value,
+    sheet_revision, transition,
 )
 from transaction_store import (
     ABORT_LIMIT, CHECK_TYPES, JSON_LIMIT, MANIFEST_LIMIT, STATUS_LIMIT, canonical_path, digest,
@@ -126,8 +126,7 @@ def _check_roll_recovery(root: Path, folder: Path, record: dict) -> None:
                 raise ValidationError("Recorded actor is not on the roster")
             if state["workflow_stage"] in {"playable", "playing"}:
                 sheet = read_existing(root, f"characters/{actor}.md")
-                if value(sheet, "Character status") != "ready":
-                    raise ValidationError("Only a ready character may make an active check")
+                _roll_gp(sheet, require_ready=True)
         parsed = parse_expression(roll["expression"])
         if parsed.normalized != roll["expression"] or (
                 check["type"].startswith("item-") and (parsed.count, parsed.sides) != (1, 20)):
@@ -191,6 +190,10 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
                 return previous
     if status not in {None, "rolled"}:
         raise ValidationError("Dice roll cannot be added to this package status")
+    # A reserved number is empty until the first request. A crashed renderer
+    # can already own it before the first status file exists. Replays are above.
+    if record is None and folder.exists() and any(folder.iterdir()):
+        raise ValidationError("Transaction ID conflict: existing draft cannot accept a first roll")
     if reroll_origin is None:
         _require_single_writer(root, folder)
     else:
@@ -227,10 +230,8 @@ def roll_once(root: Path, folder: Path, roll_id: str, expression: str, mode: str
     if (actor is not None and actor not in roster) or (actor is None and check_type != "check"):
         raise ValidationError("Missing or invalid actor for this check")
     sheet = read_existing(root, f"characters/{actor}.md") if actor else None
-    if sheet is not None and fast and value(sheet, "Character status") != "ready":
-        raise ValidationError("Only a ready character may make an active check")
     check = {"type": check_type, "actor": actor, "resolution": resolution, "origin_transaction": reroll_origin,
-             "sheet_sha256": digest(sheet), "gp": _roll_gp(sheet)}
+             "sheet_sha256": digest(sheet), "gp": _roll_gp(sheet, require_ready=fast)}
 
     def draw() -> dict:
         result = dice_roll(parsed, mode)
@@ -714,9 +715,8 @@ def _preparation_plan(root: Path, folder: Path) -> tuple[str | None, dict]:
         if not target.startswith("characters/"):
             continue
         old = read_existing(root, target)
-        before = re.search(rb"(?m)^- Character revision: ([0-9]+)$", old) if old else None
-        after = re.search(rb"(?m)^- Character revision: ([0-9]+)$", overlays[target])
-        if not after or int(after.group(1)) != (int(before.group(1)) + 1 if before else 1):
+        before = 0 if old is None else sheet_revision(old, target)
+        if sheet_revision(overlays[target], target) != before + 1:
             raise ValidationError(f"Character revision must increase exactly once: {target}")
         relative = target
         if old is not None:

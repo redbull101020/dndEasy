@@ -1,6 +1,7 @@
 """Regression coverage for sealed checks, retry and paid reroll eligibility."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import unittest
 from unittest import mock
@@ -38,6 +39,76 @@ class DurableRollTests(unittest.TestCase):
     def fee(self):
         return {"type": "paid-reroll", "origin_transaction": "00000001", "actor": "pc-01",
                 "resolution": "r-1", "new_outcome_gp_effect": 0, "new_outcome_gp_reason": "Без дохода"}
+
+    def test_first_roll_never_takes_an_existing_request_or_temporary_file(self):
+        for index, name in enumerate(("intent.json", "proposal.json", "intent.json.tmp-v4", "new/SAVE.md",
+                                      "render-pending.json.tmp-v4", "render.json"), 1):
+            with self.subTest(name=name), closing(Fixture("playing")) as game:
+                tx = f"{index:08d}"
+                commit.begin(game.root, tx)
+                folder = game.root / "transactions" / tx
+                path = folder / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"{}")
+                with mock.patch("state_commit.dice_roll", side_effect=AssertionError("unexpected draw")):
+                    with self.assertRaisesRegex(ValidationError, "conflict"):
+                        commit.resolve_check(game.root, tx, "roll-1", "1d20", "normal", 12, actor="pc-01")
+                    with self.assertRaisesRegex(ValidationError, "conflict"):
+                        commit.roll_once(game.root, folder, "roll-1", "1d20", "normal", 12, None, "pc-01", "r-1")
+                self.assertEqual(path.read_bytes(), b"{}")
+                self.assertFalse((folder / "roll-01.json").exists())
+
+    def test_reserved_empty_package_allows_draw_and_retry_after_intent(self):
+        commit.begin(self.root, "00000001")
+        result = self.first()
+        write_intent(self.fixture, "00000001")
+        with mock.patch("state_commit.dice_roll", side_effect=AssertionError("redraw")):
+            self.assertEqual(self.first(), result)
+        self.assertEqual(commit.commit_intent(self.root, "00000001")["status"], "PASS")
+
+    def test_paid_check_cannot_capture_interrupted_render(self):
+        from test_v43_recovery import interrupt_before_replace
+
+        self.scene()
+        tx = "00000002"
+        folder = self.root / "transactions" / tx
+        commit.begin(self.root, tx)
+        write_intent(self.fixture, tx, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+        with interrupt_before_replace(folder / "proposal.json"):
+            commit.commit_intent(self.root, tx)
+        before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+        with mock.patch("state_commit.dice_roll", side_effect=AssertionError("paid draw")):
+            with self.assertRaisesRegex(ValidationError, "conflict"):
+                self.reroll()
+        self.assertEqual({p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}, before)
+        self.assertEqual(commit.commit_intent(self.root, tx)["save_revision"], 7)
+        self.assertEqual(commit.gp(self.sheet.read_bytes()), 20)
+
+    def test_legacy_paid_collision_reports_inspection_without_writing(self):
+        from diagnostics import diagnose
+        from test_v43_recovery import interrupt_before_replace
+
+        self.scene()
+        tx = "00000002"
+        folder = self.root / "transactions" / tx
+        write_intent(self.fixture, tx, mutations=[{"op": "hp-delta", "actor": "pc-01", "value": -1}])
+        with interrupt_before_replace(folder / "proposal.json"):
+            commit.commit_intent(self.root, tx)
+        # Recreate the old writer's mixed package with real sealed dice.
+        draft = {p: p.read_bytes() for p in folder.iterdir()}
+        for path in draft:
+            path.unlink()
+        result = self.reroll()
+        for path, data in draft.items():
+            path.write_bytes(data)
+        before = {p: p.read_bytes() for p in folder.iterdir()}
+        report = diagnose(self.root)
+        self.assertEqual((report["action"], report["code"]), ("inspect-receipt", "CONFLICT"))
+        self.assertFalse(report["can_continue"])
+        self.assertEqual(self.reroll(), result)
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, before)
+        with self.assertRaises(ValidationError):
+            commit.abort(self.root, folder, "Отмена")
 
     def test_paid_result_cannot_be_aborted_or_drawn_again(self):
         self.scene()

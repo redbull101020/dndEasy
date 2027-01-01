@@ -12,7 +12,7 @@ from unittest import mock
 from pathlib import Path
 
 from state_commit import (_persist_roll, abort, apply_or_recover, gp, prepare, recorded_rolls,
-                          roll_once, value)
+                          roll_once, save_field)
 from state_render import audited_transition
 from v4_core import RECENT_CONTEXT_MAX_CHARS, REVIEWED_OPERATIONAL_SHA256, ValidationError, _read, validate
 
@@ -328,7 +328,7 @@ def transaction(fixture: Fixture, identifier: str, changes: dict[str, str], reas
                                      "origin_transaction": details.get("origin_transaction"),
                                      "sheet_sha256": hashlib.sha256(sheet).hexdigest(), "gp": gp(sheet)})
             _persist_roll(fixture.root, folder, record)
-        last = value(changes["SAVE.md"].encode("utf-8"), "Last transition")
+        last = save_field(changes["SAVE.md"].encode("utf-8"), "Last transition")
         changes["SAVE.md"] = line(changes["SAVE.md"], "Last transition", audited_transition(last, record, identifier))
     for relative, new_text in changes.items():
         path = folder / "new" / relative
