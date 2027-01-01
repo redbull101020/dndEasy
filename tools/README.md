@@ -1,4 +1,4 @@
-# Инструменты V4.3 Beta 2
+# Инструменты V4.3 RC 1
 
 Команды `turn_context`, `validate_runtime` и `state_render --preview` используют ту же блокировку, что и запись. Это сохраняет одну ревизию на всё время чтения. При `WRITER_BUSY` повторите запрос после завершения конкурирующей операции. Если изменилась ревизия, заново получите `bootstrap` и согласуйте обновлённый черновик.
 
@@ -48,7 +48,7 @@ python -I -B -S -X utf8 trusted.py state_commit diagnose 00000007
 
 | Операция | Что передать |
 |---|---|
-| `campaign-initialize` | В `fields` укажите начальные настройки из руководства координатора. Для локального источника укажите `local: references/…`. Программа вычислит SHA-256 и создаст ID кампании. |
+| `campaign-initialize` | В `fields` укажите начальные настройки из руководства координатора. В `Baseline reference access` укажите `local: references/…`, `remote: https://…` или согласованное `model-knowledge-only (degraded)`. При случайных характеристиках включите `Roll authority` уже на этом этапе. Программа создаст ID кампании и вычислит SHA-256 для локального файла правил. |
 | `lore-approve` | `introduction`, `constants`, `history`, `locations`, `spoilers`. |
 | `characters-approve` | Один или несколько `heroes` с `actor`, `fields` и при необходимости `sections`. Укажите исходные характеристики по шаблону, `Rules max HP` и `Opening GP`. Для переноса развития укажите в `fields` исходные `"Imported HP (current / max)": "7 / 12"`. После бонуса и экипировки программа вычтет пять недостающих HP. Без этого поля герой начинает с полными HP. При замене героя действует тот же порядок. |
 | `story-approve` | `introduction`, `goal`, `target_level`, 5–10 строк `beats`, `endings`, `spoilers`. После согласования каркаса `await-story` направляет к созданию приключения. |
@@ -159,7 +159,10 @@ python -I -B -S -X utf8 trusted.py turn_context source --source adventure --sect
 
 Профиль запуска показывает настройки текущей мастерской, границы контента и состав, когда он уже есть. Полное содержимое для подготовки утверждаемого пакета доступно через `source` с одним из типов `campaign`, `save`, `character`, `lore`, `story`, `adventure`. Для персонажа нужен ID из текущего состава. Для приключения выбирается активный сценарий или кандидат.
 
+В запросах `turn_context source` регистр имени раздела важен. Раздел листа `Currency` доступен только ведущему. В примерах подставьте ID героя и текущую ревизию.
+
 ```text
+python -I -B -S -X utf8 trusted.py turn_context source --source character --actor pc-01 --section Currency --expected-save-revision 6
 python -I -B -S -X utf8 trusted.py turn_context source --source character --actor pc-01 --section document
 python -I -B -S -X utf8 trusted.py turn_context source --source save --section document --expected-save-revision 6 --offset 4096
 python -I -B -S -X utf8 trusted.py turn_context bootstrap --component player_visible.scene.situation --expected-save-revision 6 --offset 0

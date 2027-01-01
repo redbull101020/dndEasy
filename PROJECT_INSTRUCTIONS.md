@@ -1,6 +1,6 @@
 # Project Instructions
 
-- Bootstrap revision: v4.3.0-beta.2-2026-12-31
+- Bootstrap revision: v4.3.0-rc.1-2027-01-01
 
 Этот runtime работает только в локальном Project настольного ChatGPT с доступом к распакованной папке и доверенному Python.
 

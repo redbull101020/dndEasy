@@ -11,7 +11,8 @@ import tempfile
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
 sys.path.insert(0, str(RUNTIME / "tools"))
-from test_v432_workshops import adventure, hero, initial, lore, settings, story
+from test_v432_workshops import adventure, hero, initial, intent, lore, settings, story
+from test_validate_runtime import item_card
 
 
 def exercise(root: Path) -> None:
@@ -90,13 +91,55 @@ def exercise(root: Path) -> None:
         assert result["status"] == "PASS" and not result["replayed"] and result["save_revision"] == revision
         context = bootstrap(revision, stage)
 
-    setup = workshop("campaign-initialize", initial(), "await-lore")
+    # Reproduce mistakes seen in Desktop dialogue rehearsals before approving anything.
+    start = initial()
+    start["fields"]["Ability score method"] = "4d6 drop lowest"
+    before = tree()
+    draft = intent(context, "campaign-initialize", start, approved=False)
+    error = cli("state_render", "--preview", payload=draft, reject=True)
+    assert "roll authority" in error["message"]
+    start["fields"]["Roll authority"] = "Ведущий"
+    start["fields"]["Baseline reference access"] = "degraded"
+    draft = intent(context, "campaign-initialize", start, approved=False)
+    error = cli("state_render", "--preview", payload=draft, reject=True)
+    assert "model-knowledge-only (degraded)" in error["message"] and tree() == before
+    start["fields"]["Baseline reference access"] = "model-knowledge-only (degraded)"
+    setup = workshop("campaign-initialize", start, "await-lore")
     workshop("lore-approve", lore(), "await-characters")
-    workshop("characters-approve", {"heroes": [hero("pc-01", "Астра"), hero("pc-02", "Борис")]}, "await-story")
+    imported = hero("pc-02", "Борис")
+    imported["fields"]["Imported HP (current / max)"] = "7 / 12"
+    imported["sections"] = {
+        "Inventory": item_card("ring", stackable=False, equippable=True, slot="ring",
+                               category="accessory", modifiers="max-hp=+4"),
+        "Equipment": "- Equipped: ring | slot: ring",
+    }
+    workshop("characters-approve", {"heroes": [hero("pc-01", "Астра"), imported]}, "await-story")
+    assert [p["hp"] for p in context["data"]["player_visible"]["party"]] == ["12 / 12", "11 / 16"]
     workshop("story-approve", story(), "await-story")
+    assert context["data"]["player_visible"]["next_action"] == "adventure-workshop"
     workshop("adventure-approve", adventure("pc-01", "pc-02"), "await-final-settings")
     assert context["data"]["dm_private"]["adventure_candidate"] == "0001"
-    workshop("settings-finalize", settings(), "playable")
+    final = settings()
+    del final["fields"]["Roll authority"]
+    before = tree()
+    draft = intent(context, "settings-finalize", final, approved=False)
+    assert cli("state_render", "--preview", payload=draft)["workflow_stage"] == "playable"
+    cli("state_commit", "submit-workshop", "00000006", payload=draft, reject=True)
+    assert tree() == before and bootstrap(5, "await-final-settings") == context
+    final["fields"]["Control mode"] = "Каждый управляет своим героем"
+    workshop("settings-finalize", final, "playable")
+    policy = context["data"]["player_visible"]["campaign"]
+    assert "Roll authority: Ведущий" in policy["roll_policy"]
+    assert "Control mode: Каждый управляет своим героем" in policy["party_setup"]
+    before = tree()
+    source = ("turn_context", "source", "--source", "character", "--actor", "pc-02",
+              "--expected-save-revision", "6", "--section")
+    error = cli(*source, "currency", reject=True)
+    assert '--section "Currency"' in error["message"] and "GP:" not in error["message"]
+    currency = cli(*source, "Currency")["data"]
+    assert not currency["player_visible"] and "- GP: 20" in currency["dm_private"]["content"]
+    assert tree() == before
+    print("PASS 4d6 authority, reference and section hints, HP 7/12 -> 11/16, revised control mode", flush=True)
     first = root / "adventures/0001.md"
     original = first.read_bytes()
     assert context["data"]["player_visible"]["adventure"]["participants"] == ["pc-01", "pc-02"]
@@ -117,6 +160,7 @@ def exercise(root: Path) -> None:
     public = context["data"]["player_visible"]
     assert public["adventure"]["participants"] == ["pc-02", "pc-03"]
     assert [p["name"] for p in public["party"]] == ["Борис", "Вера"]
+    assert [p["hp"] for p in public["party"]] == ["11 / 16", "12 / 12"]
     assert first.read_bytes() == original and (root / "adventures/0002.md").read_bytes() == second
     save = (root / "SAVE.md").read_text(encoding="utf-8")
     ledger = f"- Adventure: 0001 | result: success | reward: granted | save-revision: 9 | sha256: {sha256(original).hexdigest()}"

@@ -56,6 +56,17 @@ class ContextV41Tests(unittest.TestCase):
                 if stage == "await-final-settings":
                     self.assertEqual(private["adventure_candidate"], "0001")
 
+    def test_section_case_hint_preserves_source_and_visibility(self) -> None:
+        root = self.fixture("playing").root
+        with self.assertRaisesRegex(ValidationError, '--section "Currency"'):
+            build_context(root, "source", source_type="character", actor="pc-01", section="currency")
+        with self.assertRaises(ValidationError) as error:
+            build_context(root, "source", source_type="save", section="currency")
+        self.assertNotIn("Currency", str(error.exception))
+        result = build_context(root, "source", source_type="character", actor="pc-01", section="Currency")
+        self.assertFalse(result["data"]["player_visible"])
+        self.assertIn("- GP:", result["data"]["dm_private"]["content"])
+
     def test_restart_keeps_full_recent_context_and_pages_scene_at_one_revision(self) -> None:
         fixture = self.fixture("playing", party=12)
         root = fixture.root

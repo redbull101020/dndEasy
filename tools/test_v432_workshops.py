@@ -156,6 +156,15 @@ class WorkshopTests(unittest.TestCase):
                 plan = preview(self.root, intent(state, "campaign-initialize", agreed, False))
                 self.assertEqual(plan["workflow_stage"], "await-lore")
 
+    def test_short_reference_access_reports_exact_value_without_writing(self):
+        state = self.start()
+        agreed = initial()
+        agreed["fields"]["Baseline reference access"] = "degraded"
+        before = self.files()
+        with self.assertRaisesRegex(ValidationError, r"model-knowledge-only \(degraded\)"):
+            preview(self.root, intent(state, "campaign-initialize", agreed, False))
+        self.assertEqual(self.files(), before)
+
     def test_reference_digest_and_conflicting_replay(self):
         state = self.start()
         ref = self.root / "references/rules.txt"

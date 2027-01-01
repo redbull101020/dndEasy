@@ -9,7 +9,7 @@ import zipfile
 from unittest import mock
 from pathlib import Path
 
-from build_release import (ARCHIVE_NAME, CHECKSUM_NAME, PACKAGE_FILES, audit_sources, create_release,
+from build_release import (ARCHIVE_NAME, CHECKSUM_NAME, PACKAGE_FILES, ZIP_TIMESTAMP, audit_sources, create_release,
                            reset_inherited_permissions, sha256)
 
 
@@ -67,6 +67,16 @@ class ReleasePackagingTests(unittest.TestCase):
             with zipfile.ZipFile(first_archive, "r") as archive:
                 self.assertEqual(archive.namelist(), list(PACKAGE_FILES))
                 self.assertIsNone(archive.testzip())
+
+    def test_portable_zip_does_not_depend_on_local_compressor(self) -> None:
+        with tempfile.TemporaryDirectory() as output, mock.patch.object(zipfile, "zlib", None, create=True):
+            path, _ = create_release(ROOT, Path(output))
+            with zipfile.ZipFile(path) as archive:
+                for entry in archive.infolist():
+                    self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual(entry.date_time, ZIP_TIMESTAMP)
+                    self.assertEqual((entry.create_system, entry.external_attr), (3, 0o100644 << 16))
+                    self.assertEqual(archive.read(entry), (ROOT / entry.filename).read_bytes())
 
     def test_local_references_do_not_change_core_archive(self) -> None:
         with (tempfile.TemporaryDirectory() as source_dir,

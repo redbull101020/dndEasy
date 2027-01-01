@@ -464,7 +464,13 @@ def page_policy(campaign: dict[str, str], profile: str, selection: dict) -> None
 
 def source_data(root: Path, sources: dict[str, str], save: dict[str, str], source_type: str,
                 section: str, actor: str | None, offset: int) -> dict:
-    if source_type not in SOURCE_SECTIONS or section not in SOURCE_SECTIONS[source_type]:
+    allowed = SOURCE_SECTIONS.get(source_type, ())
+    if section not in allowed:
+        # Only suggest schema headings for this source. Never echo user or campaign text.
+        folded = section.casefold()
+        for heading in allowed:
+            if heading.casefold() == folded:
+                raise ValidationError(f'Source section is case-sensitive. Use --section "{heading}"')
         raise ValidationError("Source section is not allowlisted")
     if source_type == "character":
         if actor is None or actor not in {entry["id"] for entry in roster(save)}:

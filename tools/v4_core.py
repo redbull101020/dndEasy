@@ -33,12 +33,12 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/transaction_store.py": "c8eed5a88db80661863db6eafa21bc173b624caa9cf32fc97c837375422cdcb0",
     "tools/transaction_rules.py": "69c8c241a4a363e64a9858eb9c73f9d063d4f5d0037585b1925c54151feffe16",
     "tools/transaction_checks.py": "2e8d2af61e4c5ed5430b38a6c015fbc39e7a142a0fb65ffc21ae077e74d28a52",
-    "AGENTS.md": "1d9576218efba273a790a12716ade855d2961ad1442b5110fc2e85138555ce53",
-    "PROJECT_INSTRUCTIONS.md": "beac2dcd612c3f70c47a79bd4abd8984343cb44df2a6ddf4c361d2b0977e5a35",
-    "workshops/COORDINATOR_GUIDE.md": "2ec0696db3fa489c161034649245b574f0f62be97dfa23fd4154c2bc2c30c654",
+    "AGENTS.md": "2f8be1a6e97d9fe25d4f42411871d953042eca67ad06ced726f8394a13c45d13",
+    "PROJECT_INSTRUCTIONS.md": "16d61f523a9419b0615a7356d1d0c8b56be31f3c4c41c82b6e05b412720ba64e",
+    "workshops/COORDINATOR_GUIDE.md": "7b1dfb4d39c8c0e681070f17b27111e4c6228b251e705d556a71a28ba19019e8",
     "workshops/LORE_GUIDE.md": "a0e9ae67410ef1bd242639f78833a8ab9b8c0a76e32fbc3d5175227b92150559",
     "workshops/CHARACTER_GUIDE.md": "1ef999502323d29fc8da53c985baf21bb9ec80f074547a0b2173f7b6b04c3fa8",
-    "workshops/NARRATIVE_GUIDE.md": "86e18cbb32629e5dd7e4ec1da446ef6fd711864c03594006eec4387d91c65adc",
+    "workshops/NARRATIVE_GUIDE.md": "5dcdd90f3afc275abfda5a55663db87342641a806b92ed16fe73dffe62dcf2f7",
     "workshops/LORE_TEMPLATE.md": "fbac9df3cb1394b3a9a3ee2ab554c3cb25034e87d43469340575616a6019e8a4",
     "workshops/CHARACTER_TEMPLATE.md": "005b2eef436718d5e8ea0acdfcafef26ae5d9741f149a26351b75f4c2d5899c6",
     "workshops/STORY_TEMPLATE.md": "ec87e194a29885c7ab909610870c27f3a82b350e03d5e0d4efb839967eb6443b",
@@ -46,9 +46,9 @@ REVIEWED_OPERATIONAL_SHA256 = {
     "tools/dice.py": "920e879c297238928edfbcf50c69be1d0bff783eb78c0ad63f5a2796648a62f8",
     "tools/state_commit.py": "ebcdb648fd9a6094f6ff5210e19fc5528a357aa84e20fc41ad14c8fc4047a1cc",
     "tools/state_render.py": "cc7a44445c2a75dbdf4b7bad64b7a02c8e2e14a3305ca13eb5150e09255c4b5c",
-    "tools/turn_context.py": "ebae38cf311ee07c4a9b119b2ddac3833deeb2a9abb88667c7a1205c63a4d16c",
+    "tools/turn_context.py": "30e8253d89b84cf2fdca447c7f4af719a95eefbd5c5a69820cf047533de6c025",
     "tools/validate_runtime.py": "e8779fe628b42a7cb3afaa7f52b316c2c1d2d8d0f6972cf02040a84c425cf71a",
-    "tools/build_release.py": "2a8d873e227d44f709e232fb9c5fc94342d56413ce370fdc69a6b289d4e60846",
+    "tools/build_release.py": "931d6b12d50779468b33a25f8abf22695ba31374f18c4bce9fa98b33798c5fce",
 }
 CAMPAIGN_SECTIONS = (
     "Metadata", "Rules Baseline", "Campaign Premise", "Play Style", "Narrative Direction",
@@ -647,7 +647,8 @@ def _validate_source(root: Path, campaign: dict[str, str], turn: bool) -> None:
             require(ip.is_global, "Private IP source forbidden")
         require(digest == "remote-unpinned", "Remote source digest must be remote-unpinned")
         return
-    raise ValidationError("Invalid baseline reference access")
+    raise ValidationError("Invalid baseline reference access. Use 'local: references/<file>', "
+                          "'remote: https://<host>/<path>' or 'model-knowledge-only (degraded)'")
 
 
 def _validate_character(text: str, character_id: str, campaign_id: str, revision: int,

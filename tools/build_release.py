@@ -23,9 +23,9 @@ from transaction_store import read_bounded
 from v4_core import _safe_path, validate
 
 
-ARCHIVE_NAME = "GPT-DND-Runtime-v4.3.0-beta.2-2026-12-31.zip"
+ARCHIVE_NAME = "GPT-DND-Runtime-v4.3.0-rc.1-2027-01-01.zip"
 CHECKSUM_NAME = ARCHIVE_NAME.removesuffix(".zip") + ".sha256"
-ZIP_TIMESTAMP = (2026, 12, 31, 0, 0, 0)
+ZIP_TIMESTAMP = (2027, 1, 1, 0, 0, 0)
 
 # These two documents are mutable in a campaign. Pin only the distribution
 # templates here, independently of the state validation used during play.
@@ -183,13 +183,13 @@ def audit_sources(root: Path) -> dict[str, bytes]:
 
 
 def write_archive(reviewed: dict[str, bytes], target: Path) -> None:
-    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+    # Keep the release digest independent of the platform's DEFLATE implementation.
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as archive:
         for relative in PACKAGE_FILES:
             info = zipfile.ZipInfo(relative, ZIP_TIMESTAMP)
-            info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            archive.writestr(info, reviewed[relative], compresslevel=9)
+            archive.writestr(info, reviewed[relative])
 
 
 def verify_archive(path: Path) -> None:
